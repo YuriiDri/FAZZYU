@@ -58,6 +58,7 @@ type AiConceptModalState = {
 export default function CustomOrderPage() {
   const {
     customizedMaterials,
+    deliveryZones,
     submitNormalizedCustomOrder,
     savePhotoboothQrCode,
     createChatSession,
@@ -73,6 +74,7 @@ export default function CustomOrderPage() {
   const [category, setCategory] = useState("Bouquets");
   const [quantities, setQuantities] = useState<Record<string, number>>({});
   const [themeInput, setThemeInput] = useState("");
+  const [colorPalette, setColorPalette] = useState("");
   const [size, setSize] = useState("Medium");
   const [description, setDescription] = useState("");
   const [images, setImages] = useState<string[]>([]);
@@ -82,6 +84,8 @@ export default function CustomOrderPage() {
 
   const [customerName, setCustomerName] = useState("");
   const [customerContact, setCustomerContact] = useState("");
+  const [customerFbLink, setCustomerFbLink] = useState("");
+  const [selectedZoneName, setSelectedZoneName] = useState("");
   const [customerAddress, setCustomerAddress] = useState("");
   const [notes, setNotes] = useState("");
 
@@ -139,7 +143,10 @@ export default function CustomOrderPage() {
     });
   }
 
-  const materialsPrice = customizedMaterials.reduce((sum, mat) => sum + (mat.price * (quantities[mat.id] || 0)), 0);
+  const materialsPrice = customizedMaterials.reduce(
+    (sum, mat) => sum + mat.price * (quantities[mat.id] || 0),
+    0
+  );
   const totalPrice = materialsPrice;
 
   function resetGeneratedOutputs() {
@@ -174,7 +181,6 @@ export default function CustomOrderPage() {
         },
       });
 
-      // Persist generated QR & share code to Supabase `photobooth_qr_code`
       await savePhotoboothQrCode({
         shareCode,
         presetId: pbPresetId,
@@ -229,7 +235,6 @@ export default function CustomOrderPage() {
     setAiModal((prev) => ({ ...prev, isOpen: false }));
     setUsedAiChat(true);
 
-    // Ensure a `chat_session` row exists in Supabase and log customer message
     let activeSessionId = chatSessionId;
     if (!activeSessionId) {
       activeSessionId = await createChatSession();
@@ -332,13 +337,14 @@ export default function CustomOrderPage() {
 
     let prompt = `I am designing a custom ${size} ${category}. `;
     if (selectedMaterialsSummary) prompt += `I want it to include these materials: ${selectedMaterialsSummary}. `;
+    if (colorPalette) prompt += `Color palette: ${colorPalette}. `;
     if (themeInput) prompt += `The theme should be: ${themeInput}. `;
     if (description) prompt += `Additional details: ${description}. `;
 
     prompt += `Please generate an image concept for this exact design.`;
 
-    if (prompt.includes("Please generate an image concept") && !selectedMaterialsSummary && !description) {
-      toast.info("Please select some flowers or add a description first!");
+    if (!selectedMaterialsSummary && !description && !themeInput && !colorPalette) {
+      toast.info("Please select some flowers, colors, or add a description first!");
       return;
     }
 
@@ -411,8 +417,44 @@ export default function CustomOrderPage() {
 
   async function handleSubmitOrder(e: React.FormEvent) {
     e.preventDefault();
-    if (!customerName.trim() || !customerContact.trim()) {
-      toast.error("Please fill in your name and contact information.");
+
+    // 1. Validate category-specific specifications
+    const selectedFlowerCount = flowers.reduce(
+      (sum, f) => sum + (quantities[f.id] || 0),
+      0
+    );
+
+    if (category === "Bouquets" && selectedFlowerCount === 0) {
+      toast.error("Please select at least 1 flower for your custom bouquet.");
+      return;
+    }
+
+    if (category === "Themed" && !themeInput.trim()) {
+      toast.error("Please enter your desired theme in Step 2.");
+      return;
+    }
+
+    if ((category === "Dolls" || category === "Crafts") && !description.trim()) {
+      toast.error(`Please describe your custom ${category.toLowerCase()} concept in Step 3.`);
+      return;
+    }
+
+    // 2. Validate customer contact & delivery fields
+    if (!customerName.trim()) {
+      toast.error("Please enter your full name.");
+      return;
+    }
+
+    const trimmedContact = customerContact.trim();
+    const isValidEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedContact);
+    const digitCount = trimmedContact.replace(/\D/g, "").length;
+    if (!isValidEmail && digitCount < 7) {
+      toast.error("Please enter a valid mobile number (e.g. 09XXXXXXXXX) or email address.");
+      return;
+    }
+
+    if (!customerAddress.trim()) {
+      toast.error("Please enter your delivery address or meetup location.");
       return;
     }
 
@@ -446,26 +488,40 @@ export default function CustomOrderPage() {
 
       let compiledTitle = `Custom ${category}`;
       let compiledDefinition = `Size: ${size}`;
+      if (colorPalette.trim()) {
+        compiledDefinition += ` | Color: ${colorPalette.trim()}`;
+      }
       if (category === "Bouquets") {
-        compiledDefinition += ` | Materials: ${selectedMaterialsSummary || "None selected"}`;
+        compiledDefinition += ` | Materials: ${selectedMaterialsSummary}`;
       } else if (category === "Themed") {
-        compiledDefinition += ` | Theme: ${themeInput}`;
+        compiledDefinition += ` | Theme: ${themeInput.trim()}`;
       }
 
-      // Save across normalized 3NF tables: `customer`, `customization_inquiry`, `inquiry_material`, `reference_image`, `ai_design`, `orders`
+      const fullAddress = selectedZoneName
+        ? `${customerAddress.trim()} (${selectedZoneName})`
+        : customerAddress.trim();
+
+      const compiledNotes = [
+        customerFbLink.trim() ? `FB / Messenger: ${customerFbLink.trim()}` : "",
+        notes.trim(),
+      ]
+        .filter(Boolean)
+        .join("\n");
+
       await submitNormalizedCustomOrder({
         orderId,
         title: compiledTitle,
         price: totalPrice,
         category,
         size,
-        themeInput,
-        description: description || "Custom client request.",
+        color: colorPalette.trim(),
+        themeInput: themeInput.trim(),
+        description: description.trim() || `Custom ${category} request (${compiledDefinition})`,
         definition: compiledDefinition,
-        customerName,
-        customerContact,
-        customerAddress,
-        notes,
+        customerName: customerName.trim(),
+        customerContact: trimmedContact,
+        customerAddress: fullAddress,
+        notes: compiledNotes,
         selectedMaterials: selectedMaterialsList.map((m) => ({
           materialId: m.materialId,
           quantity: m.quantity,
@@ -481,7 +537,7 @@ export default function CustomOrderPage() {
       }
 
       const summaryText = encodeURIComponent(
-        `Hello! I just submitted a Custom Order on your website!\n\nOrder ID: ${orderId}\nCategory: ${category}\nDetails: ${compiledDefinition}\nTotal Price: ₱${totalPrice}\nName: ${customerName}\nContact: ${customerContact}${inspoText}`
+        `Hello! I just submitted a Custom Order on your website!\n\nOrder ID: ${orderId}\nCategory: ${category}\nDetails: ${compiledDefinition}\nDelivery: ${fullAddress}\nEstimated Price: ₱${totalPrice}\nName: ${customerName.trim()}\nContact: ${trimmedContact}${inspoText}`
       );
 
       toast.dismiss(toastId);
@@ -518,7 +574,9 @@ export default function CustomOrderPage() {
           <h1 className="font-serif text-2xl sm:text-4xl text-white flex items-center gap-2.5 sm:gap-3">
             <Sparkles className="w-7 h-7 sm:w-8 sm:h-8 text-[#ca498c] flex-shrink-0" /> Customize Your Creation
           </h1>
-          <p className="text-white/70 text-xs sm:text-sm mt-2">Design your personalized masterpiece manually, or let our AI generate a concept for you!</p>
+          <p className="text-white/70 text-xs sm:text-sm mt-2">
+            Design your personalized masterpiece manually, or let our AI generate a concept for you! Fields marked with <span className="text-[#ca498c] font-semibold">*</span> are required.
+          </p>
         </div>
 
         {/* ── CUSTOMIZED ORDER FORM ── */}
@@ -590,7 +648,7 @@ export default function CustomOrderPage() {
           </div>
 
           <div className="bg-[#140e11] border border-white/20 rounded-[20px] p-4 sm:p-6 space-y-4 shadow-xl">
-            <h2 className="font-serif text-lg sm:text-xl text-white/90">1. Choose Creation Type</h2>
+            <h2 className="font-serif text-lg sm:text-xl text-white/90">1. Choose Creation Type *</h2>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
               {CATEGORIES.map((cat) => (
                 <button
@@ -607,7 +665,10 @@ export default function CustomOrderPage() {
 
           {category === "Bouquets" && (
             <div className="bg-[#140e11] border border-white/20 rounded-[20px] p-4 sm:p-6 space-y-5 sm:space-y-6 shadow-xl">
-              <h2 className="font-serif text-lg sm:text-xl text-white/90">2. Select Flowers & Quantities</h2>
+              <div className="flex items-center justify-between">
+                <h2 className="font-serif text-lg sm:text-xl text-white/90">2. Select Flowers & Quantities *</h2>
+                <span className="text-xs text-white/60">Select at least 1 flower</span>
+              </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5 sm:gap-3 max-h-[420px] overflow-y-auto pr-1">
                 {flowers.map((flower) => {
                   const qty = quantities[flower.id] || 0;
@@ -617,7 +678,8 @@ export default function CustomOrderPage() {
                       <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-[10px] overflow-hidden mb-2 border border-white/20 bg-black/40">
                         {flower.image ? <img src={flower.image} alt={flower.name} className="w-full h-full object-cover" /> : <div className="w-full h-full flex items-center justify-center text-white/20 text-xs">No Img</div>}
                       </div>
-                      <span className="text-xs font-medium text-white leading-tight mb-2.5 sm:mb-3">{flower.name}</span>
+                      <span className="text-xs font-medium text-white leading-tight mb-1">{flower.name}</span>
+                      <span className="text-[11px] text-[#E8A0BE] mb-2">₱{flower.price}</span>
                       <div className="flex items-center gap-2 bg-black/50 px-2.5 py-1 rounded-full border border-white/10">
                         <button type="button" onClick={() => handleQuantityChange(flower.id, -1)} className="text-white/70 hover:text-white p-0.5"><Minus className="w-3 h-3" /></button>
                         <span className="text-xs font-medium text-white w-4">{qty}</span>
@@ -632,29 +694,47 @@ export default function CustomOrderPage() {
 
           {category === "Themed" && (
             <div className="bg-[#140e11] border border-white/20 rounded-[20px] p-4 sm:p-6 space-y-4 shadow-xl">
-              <h2 className="font-serif text-lg sm:text-xl text-white/90">2. Theme Specification</h2>
+              <h2 className="font-serif text-lg sm:text-xl text-white/90">2. Theme Specification *</h2>
               <div>
-                <label className="block text-xs sm:text-sm font-medium text-white/80 mb-2">What theme do you want?</label>
-                <input type="text" value={themeInput} onChange={(e) => setThemeInput(e.target.value)} placeholder="e.g. Graduation, Valentine's..." className="w-full h-11 sm:h-12 bg-black/40 border border-white/20 rounded-[10px] px-4 text-sm text-white outline-none focus:border-[#ca498c]" />
+                <label className="block text-xs sm:text-sm font-medium text-white/80 mb-2">What theme or character do you want? *</label>
+                <input
+                  type="text"
+                  required
+                  value={themeInput}
+                  onChange={(e) => setThemeInput(e.target.value)}
+                  placeholder="e.g. Rapunzel, Minnie Mouse, Graduation, Valentine's..."
+                  className="w-full h-11 sm:h-12 bg-black/40 border border-white/20 rounded-[10px] px-4 text-sm text-white outline-none focus:border-[#ca498c]"
+                />
               </div>
             </div>
           )}
 
           {(category === "Dolls" || category === "Crafts") && (
             <div className="bg-[#140e11] border border-white/20 rounded-[20px] p-4 sm:p-6 space-y-4 shadow-xl">
-              <h2 className="font-serif text-lg sm:text-xl text-white/90">2. {category} Details</h2>
-              <p className="text-xs text-white/60">Describe your custom concept thoroughly in the description box below!</p>
+              <h2 className="font-serif text-lg sm:text-xl text-white/90">2. {category} Details *</h2>
+              <p className="text-xs text-white/60">Please describe your custom {category.toLowerCase()} concept in the Order Description box below so we can quote accurately.</p>
             </div>
           )}
 
           <div className="bg-[#140e11] border border-white/20 rounded-[20px] p-4 sm:p-6 space-y-5 sm:space-y-6 shadow-xl">
-            <h2 className="font-serif text-lg sm:text-xl text-white/90">3. Select Wrapping Style & Size</h2>
+            <h2 className="font-serif text-lg sm:text-xl text-white/90">3. Select Wrapping Style, Color & Size</h2>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6 mb-4">
               <div>
-                <label className="block text-xs sm:text-sm font-medium text-white/80 mb-2">Bouquet / Item Size</label>
+                <label className="block text-xs sm:text-sm font-medium text-white/80 mb-2">Bouquet / Item Size *</label>
                 <select value={size} onChange={(e) => setSize(e.target.value)} className="w-full h-11 sm:h-12 bg-black/40 border border-white/20 rounded-[10px] px-4 text-sm text-white outline-none focus:border-[#ca498c]">
                   {SIZE_OPTIONS.map((s) => <option key={s} value={s} className="bg-[#140e11] text-white">{s}</option>)}
                 </select>
+              </div>
+
+              <div>
+                <label className="block text-xs sm:text-sm font-medium text-white/80 mb-2">Preferred Color Palette</label>
+                <input
+                  type="text"
+                  value={colorPalette}
+                  onChange={(e) => setColorPalette(e.target.value)}
+                  placeholder="e.g. Pastel Pink & White, Lavender & Gold"
+                  className="w-full h-11 sm:h-12 bg-black/40 border border-white/20 rounded-[10px] px-4 text-sm text-white outline-none focus:border-[#ca498c]"
+                />
               </div>
             </div>
 
@@ -669,7 +749,8 @@ export default function CustomOrderPage() {
                       <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-[10px] overflow-hidden mb-2 border border-white/20 bg-black/40">
                         {wrap.image ? <img src={wrap.image} alt={wrap.name} className="w-full h-full object-cover" /> : <div className="w-full h-full flex items-center justify-center text-white/20 text-xs">No Img</div>}
                       </div>
-                      <span className="text-xs font-medium text-white leading-tight mb-2.5 sm:mb-3">{wrap.name}</span>
+                      <span className="text-xs font-medium text-white leading-tight mb-1">{wrap.name}</span>
+                      <span className="text-[11px] text-[#E8A0BE] mb-2">₱{wrap.price}</span>
                       <div className="flex items-center gap-2 bg-black/50 px-2.5 py-1 rounded-full border border-white/10">
                         <button type="button" onClick={() => handleQuantityChange(wrap.id, -1)} className="text-white/70 hover:text-white p-0.5"><Minus className="w-3 h-3" /></button>
                         <span className="text-xs font-medium text-white w-4">{qty}</span>
@@ -682,8 +763,17 @@ export default function CustomOrderPage() {
             </div>
 
             <div>
-              <label className="block text-xs sm:text-sm font-medium text-white/80 mb-2">Order Description & Instructions</label>
-              <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={3} placeholder="Describe specific requests..." className="w-full bg-black/40 border border-white/20 rounded-[10px] p-3.5 sm:p-4 text-sm text-white outline-none focus:border-[#ca498c] resize-none" />
+              <label className="block text-xs sm:text-sm font-medium text-white/80 mb-2">
+                Order Description & Instructions {(category === "Dolls" || category === "Crafts") ? "*" : ""}
+              </label>
+              <textarea
+                required={category === "Dolls" || category === "Crafts"}
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                rows={3}
+                placeholder="Describe specific requests, ribbon preferences, or custom details..."
+                className="w-full bg-black/40 border border-white/20 rounded-[10px] p-3.5 sm:p-4 text-sm text-white outline-none focus:border-[#ca498c] resize-none"
+              />
             </div>
 
             <div>
@@ -706,13 +796,82 @@ export default function CustomOrderPage() {
           </div>
 
           <div className="bg-[#140e11] border border-white/20 rounded-[20px] p-4 sm:p-6 space-y-4 shadow-xl">
-            <h2 className="font-serif text-lg sm:text-xl text-white/90">4. Your Information & Delivery Card</h2>
+            <h2 className="font-serif text-lg sm:text-xl text-white/90">4. Your Information & Delivery Card *</h2>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div><label className="block text-xs sm:text-sm font-medium text-white/80 mb-1">Full Name *</label><input type="text" required value={customerName} onChange={(e) => setCustomerName(e.target.value)} className="w-full h-11 sm:h-12 bg-black/40 border border-white/20 rounded-[10px] px-4 text-sm text-white outline-none focus:border-[#ca498c]" /></div>
-              <div><label className="block text-xs sm:text-sm font-medium text-white/80 mb-1">Contact Number / FB Link *</label><input type="text" required value={customerContact} onChange={(e) => setCustomerContact(e.target.value)} className="w-full h-11 sm:h-12 bg-black/40 border border-white/20 rounded-[10px] px-4 text-sm text-white outline-none focus:border-[#ca498c]" /></div>
+              <div>
+                <label className="block text-xs sm:text-sm font-medium text-white/80 mb-1">Full Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                  placeholder="Juan Dela Cruz"
+                  className="w-full h-11 sm:h-12 bg-black/40 border border-white/20 rounded-[10px] px-4 text-sm text-white outline-none focus:border-[#ca498c]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs sm:text-sm font-medium text-white/80 mb-1">Mobile Number or Email *</label>
+                <input
+                  type="text"
+                  required
+                  value={customerContact}
+                  onChange={(e) => setCustomerContact(e.target.value)}
+                  placeholder="0917XXXXXXX or you@email.com"
+                  className="w-full h-11 sm:h-12 bg-black/40 border border-white/20 rounded-[10px] px-4 text-sm text-white outline-none focus:border-[#ca498c]"
+                />
+              </div>
             </div>
-            <div><label className="block text-xs sm:text-sm font-medium text-white/80 mb-1">Delivery Address / Meetup Location</label><input type="text" value={customerAddress} onChange={(e) => setCustomerAddress(e.target.value)} className="w-full h-11 sm:h-12 bg-black/40 border border-white/20 rounded-[10px] px-4 text-sm text-white outline-none focus:border-[#ca498c]" /></div>
-            <div><label className="block text-xs sm:text-sm font-medium text-white/80 mb-1">Additional Notes</label><textarea value={notes} onChange={(e) => setNotes(e.target.value)} rows={2} className="w-full bg-black/40 border border-white/20 rounded-[10px] p-3.5 sm:p-4 text-sm text-white outline-none focus:border-[#ca498c] resize-none" /></div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs sm:text-sm font-medium text-white/80 mb-1">Delivery Area / Service Zone</label>
+                <select
+                  value={selectedZoneName}
+                  onChange={(e) => setSelectedZoneName(e.target.value)}
+                  className="w-full h-11 sm:h-12 bg-black/40 border border-white/20 rounded-[10px] px-4 text-sm text-white outline-none focus:border-[#ca498c]"
+                >
+                  <option value="" className="bg-[#140e11] text-white">Select Area / Other Location</option>
+                  {deliveryZones.map((z) => (
+                    <option key={z.id} value={z.zoneName} className="bg-[#140e11] text-white">
+                      {z.zoneName}{z.isFreeDelivery ? " (Free Delivery)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs sm:text-sm font-medium text-white/80 mb-1">Facebook Name / Profile Link (Optional)</label>
+                <input
+                  type="text"
+                  value={customerFbLink}
+                  onChange={(e) => setCustomerFbLink(e.target.value)}
+                  placeholder="e.g. fb.com/username"
+                  className="w-full h-11 sm:h-12 bg-black/40 border border-white/20 rounded-[10px] px-4 text-sm text-white outline-none focus:border-[#ca498c]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs sm:text-sm font-medium text-white/80 mb-1">Street / Barangay / Meetup Location *</label>
+              <input
+                type="text"
+                required
+                value={customerAddress}
+                onChange={(e) => setCustomerAddress(e.target.value)}
+                placeholder="House/Unit No., Street, Barangay, or Meetup Point"
+                className="w-full h-11 sm:h-12 bg-black/40 border border-white/20 rounded-[10px] px-4 text-sm text-white outline-none focus:border-[#ca498c]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs sm:text-sm font-medium text-white/80 mb-1">Additional Notes / Card Message</label>
+              <textarea
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                rows={2}
+                placeholder="Dedication message, preferred delivery date, or landmarks..."
+                className="w-full bg-black/40 border border-white/20 rounded-[10px] p-3.5 sm:p-4 text-sm text-white outline-none focus:border-[#ca498c] resize-none"
+              />
+            </div>
           </div>
 
           <div className="bg-[#140e11] border border-white/20 rounded-[20px] p-4 sm:p-6 space-y-4 shadow-xl">

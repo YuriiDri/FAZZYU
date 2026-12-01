@@ -3,6 +3,7 @@ import { useNavigate, useParams } from "react-router";
 import {
   ArrowLeft,
   Plus,
+  Minus,
   Upload,
   X,
   Calendar,
@@ -10,6 +11,8 @@ import {
   Ban,
   Trash2,
   Truck,
+  ShoppingBag,
+  Layers,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -17,6 +20,8 @@ import {
   supabase,
   type Order,
   type OrderLifecycleStatus,
+  type OrderProductItem,
+  type OrderMaterialItem,
 } from "@/app/context/AppDataContext";
 import { AdminDropdown } from "@/app/components/admin/AdminDropdown";
 
@@ -54,9 +59,72 @@ function normalizeCustomerStatus(status?: Order["status"]): OrderLifecycleStatus
   }
 }
 
+function generateCustOrderId(): string {
+  return `#YC-CUST-${Math.floor(1000 + Math.random() * 9000)}`;
+}
+
+function collectUsedCatalogNumbers(
+  existingOrders: Order[],
+  existingProducts: Array<Record<string, any>>
+): { usedNumbers: Set<number>; maxNum: number } {
+  const usedNumbers = new Set<number>();
+  let maxNum = 0;
+
+  const scanList = (list: Array<Record<string, any>>) => {
+    for (const item of list) {
+      const candidates = [item?.id, item?.orderId, item?.order_code, item?.code];
+      for (const rawVal of candidates) {
+        if (rawVal === null || rawVal === undefined) continue;
+        const str = String(rawVal).trim().toUpperCase();
+        if (!str || str.startsWith("#YC-CUST-")) continue;
+
+        const ycMatch = str.match(/^#?YC-(\d+)$/);
+        if (ycMatch) {
+          const num = Number(ycMatch[1]);
+          usedNumbers.add(num);
+          maxNum = Math.max(maxNum, num);
+          continue;
+        }
+
+        const plainNumMatch = str.match(/^#?(\d+)$/);
+        if (plainNumMatch) {
+          const num = Number(plainNumMatch[1]);
+          usedNumbers.add(num);
+          maxNum = Math.max(maxNum, num);
+        }
+      }
+    }
+  };
+
+  scanList(existingOrders as Array<Record<string, any>>);
+  scanList(existingProducts);
+
+  return { usedNumbers, maxNum };
+}
+
+function getNextCatalogProductId(
+  existingOrders: Order[],
+  existingProducts: Array<Record<string, any>>
+): string {
+  const { usedNumbers, maxNum } = collectUsedCatalogNumbers(
+    existingOrders,
+    existingProducts
+  );
+
+  let candidate = maxNum + 1;
+  while (usedNumbers.has(candidate)) {
+    candidate += 1;
+  }
+
+  return `#YC-${candidate}`;
+}
+
 export default function AdminEditOrderPage() {
   const { id: rawId } = useParams<{ id: string }>();
   const {
+    products,
+    nextCatalogProductId,
+    inventory,
     orders,
     deliveryZones,
     updateOrder,
@@ -99,11 +167,9 @@ export default function AdminEditOrderPage() {
 
   // Customer & Delivery Details
   const [orderId, setOrderId] = useState(
-    existing?.id ??
-      (isNew
-        ? `#YC-${Math.floor(1000 + Math.random() * 9000)}`
-        : decodedId || "#YC-0000")
+    existing?.id ?? (isNew ? nextCatalogProductId : decodedId || "#YC-1")
   );
+  const [hasManualIdEdit, setHasManualIdEdit] = useState(false);
   const [customer, setCustomer] = useState(existing?.customer ?? "");
   const [customerPhone, setCustomerPhone] = useState(existing?.customerPhone ?? "");
   const [customerEmail, setCustomerEmail] = useState(existing?.customerEmail ?? "");
@@ -117,6 +183,18 @@ export default function AdminEditOrderPage() {
   );
   const [notes, setNotes] = useState(existing?.notes ?? "");
 
+  // `order_item` & `order_item_material` state
+  const [selectedOrderItems, setSelectedOrderItems] = useState<OrderProductItem[]>(
+    existing?.orderItems ?? []
+  );
+  const [selectedMaterials, setSelectedMaterials] = useState<OrderMaterialItem[]>(
+    existing?.materialsUsed ?? []
+  );
+  const [pickerProductId, setPickerProductId] = useState<string>("");
+  const [pickerProductQty, setPickerProductQty] = useState<number>(1);
+  const [pickerMaterialId, setPickerMaterialId] = useState<string>("");
+  const [pickerMaterialQty, setPickerMaterialQty] = useState<number>(1);
+
   // Images
   const [images, setImages] = useState<string[]>(existing?.images ?? []);
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
@@ -124,6 +202,25 @@ export default function AdminEditOrderPage() {
   const [imgUrl, setImgUrl] = useState("");
   const [isSaving, setIsSaving] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!isNew || existing || hasManualIdEdit) return;
+    if (nextCatalogProductId) {
+      setOrderId(nextCatalogProductId);
+    }
+  }, [isNew, existing, hasManualIdEdit, nextCatalogProductId]);
+
+  useEffect(() => {
+    if (!pickerProductId && products.length > 0) {
+      setPickerProductId(String(products[0].id));
+    }
+  }, [products, pickerProductId]);
+
+  useEffect(() => {
+    if (!pickerMaterialId && inventory.length > 0) {
+      setPickerMaterialId(String(inventory[0].id));
+    }
+  }, [inventory, pickerMaterialId]);
 
   useEffect(() => {
     if (!existing) return;
@@ -151,8 +248,24 @@ export default function AdminEditOrderPage() {
       existing.paymentDate ?? new Date().toISOString().split("T")[0]
     );
     setNotes(existing.notes ?? "");
+    setSelectedOrderItems(existing.orderItems ?? []);
+    setSelectedMaterials(existing.materialsUsed ?? []);
     setImages(existing.images ?? []);
   }, [existing]);
+
+  // When a user starts typing a customer name on a catalog item (#YC-5),
+  // automatically swap the Order / Item ID to a valid #YC-CUST-... ID.
+  function handleCustomerNameChange(value: string) {
+    setCustomer(value);
+    if (
+      !isExistingCustOrder &&
+      value.trim() &&
+      !orderId.trim().toUpperCase().startsWith("#YC-CUST-")
+    ) {
+      setHasManualIdEdit(true);
+      setOrderId(generateCustOrderId());
+    }
+  }
 
   const selectedZone = deliveryZones.find((z) => z.id === zoneId) ?? null;
   const zoneDropdownOptions = [
@@ -186,6 +299,96 @@ export default function AdminEditOrderPage() {
 
   function handleExit() {
     navigate(isExistingCustOrder ? "/admin/order-list" : "/admin/orders");
+  }
+
+  // Handlers for `order_item`
+  function handleAddOrderItem() {
+    const prod = products.find((p) => String(p.id) === pickerProductId);
+    if (!prod) return;
+    const qty = Math.max(1, Number(pickerProductQty) || 1);
+
+    setSelectedOrderItems((prev) => {
+      const idx = prev.findIndex((i) => i.productId === prod.id);
+      const next =
+        idx >= 0
+          ? prev.map((item, i) =>
+              i === idx ? { ...item, quantity: item.quantity + qty } : item
+            )
+          : [
+              ...prev,
+              {
+                productId: prod.id,
+                name: prod.name,
+                quantity: qty,
+                unitPrice: prod.price,
+              },
+            ];
+
+      const computedTotal = next.reduce(
+        (sum, it) => sum + it.quantity * it.unitPrice,
+        0
+      );
+      if (computedTotal > 0) setPrice(String(computedTotal));
+      if (!title.trim()) setTitle(prod.name);
+      return next;
+    });
+    setPickerProductQty(1);
+  }
+
+  function handleUpdateOrderItemQty(productId: number, delta: number) {
+    setSelectedOrderItems((prev) => {
+      const next = prev
+        .map((it) =>
+          it.productId === productId
+            ? { ...it, quantity: it.quantity + delta }
+            : it
+        )
+        .filter((it) => it.quantity > 0);
+      const computedTotal = next.reduce(
+        (sum, it) => sum + it.quantity * it.unitPrice,
+        0
+      );
+      if (next.length > 0) setPrice(String(computedTotal));
+      return next;
+    });
+  }
+
+  // Handlers for `order_item_material`
+  function handleAddMaterialItem() {
+    const mat = inventory.find((m) => String(m.id) === pickerMaterialId);
+    if (!mat) return;
+    const qty = Math.max(1, Number(pickerMaterialQty) || 1);
+    const matId = Number(mat.id);
+
+    setSelectedMaterials((prev) => {
+      const idx = prev.findIndex((m) => m.materialId === matId);
+      if (idx >= 0) {
+        return prev.map((item, i) =>
+          i === idx ? { ...item, quantity: item.quantity + qty } : item
+        );
+      }
+      return [
+        ...prev,
+        {
+          materialId: matId,
+          name: mat.name,
+          quantity: qty,
+          unit: mat.unit || "pcs",
+          unitPrice: mat.unitPrice || 0,
+        },
+      ];
+    });
+    setPickerMaterialQty(1);
+  }
+
+  function handleUpdateMaterialQty(materialId: number, delta: number) {
+    setSelectedMaterials((prev) =>
+      prev
+        .map((m) =>
+          m.materialId === materialId ? { ...m, quantity: m.quantity + delta } : m
+        )
+        .filter((m) => m.quantity > 0)
+    );
   }
 
   function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -265,11 +468,26 @@ export default function AdminEditOrderPage() {
     try {
       const finalImages = await uploadImagesToStorage();
       const rawIdTrimmed = orderId.trim();
-      const cleanProductId = rawIdTrimmed.toUpperCase().startsWith("#YC-CUST-")
-        ? `#YC-${Math.floor(1000 + Math.random() * 9000)}`
-        : rawIdTrimmed.startsWith("#")
-        ? rawIdTrimmed
-        : `#YC-${rawIdTrimmed.replace(/^YC-/i, "")}`;
+      const fallbackCatalogId =
+        nextCatalogProductId || getNextCatalogProductId(orders, products);
+
+      let cleanProductId = rawIdTrimmed.toUpperCase().startsWith("#YC-CUST-")
+        ? fallbackCatalogId
+        : rawIdTrimmed
+        ? rawIdTrimmed.startsWith("#")
+          ? rawIdTrimmed
+          : `#YC-${rawIdTrimmed.replace(/^YC-/i, "")}`
+        : fallbackCatalogId;
+
+      if (!existing || isExistingCustOrder) {
+        const { usedNumbers } = collectUsedCatalogNumbers(orders, products);
+        const parsedNumMatch = cleanProductId
+          .toUpperCase()
+          .match(/^#?YC-(\d+)$/);
+        if (parsedNumMatch && usedNumbers.has(Number(parsedNumMatch[1]))) {
+          cleanProductId = fallbackCatalogId;
+        }
+      }
 
       const payload: Order = {
         id: cleanProductId,
@@ -308,7 +526,7 @@ export default function AdminEditOrderPage() {
     }
   }
 
-  // Save Customer Order (#YC-CUST-XXXX)
+  // Save Customer Order (#YC-CUST-XXXX) + `order_item` + `order_item_material`
   async function handleSaveOrder() {
     if (!title.trim()) {
       toast.error("Arrangement / order title is required.");
@@ -322,15 +540,40 @@ export default function AdminEditOrderPage() {
     setIsSaving(true);
     try {
       const finalImages = await uploadImagesToStorage();
-      const rawIdTrimmed = orderId.trim();
-      const cleanCustOrderId = rawIdTrimmed
-        .toUpperCase()
-        .startsWith("#YC-CUST-")
+      const rawIdTrimmed = orderId.trim().toUpperCase();
+      const cleanCustOrderId = isExistingCustOrder
+        ? rawIdTrimmed.startsWith("#YC-CUST-")
+          ? rawIdTrimmed
+          : `#YC-CUST-${
+              rawIdTrimmed.replace(/^#?(YC-CUST-|YC-)?/i, "") ||
+              Math.floor(1000 + Math.random() * 9000)
+            }`
+        : rawIdTrimmed.startsWith("#YC-CUST-")
         ? rawIdTrimmed
-        : `#YC-CUST-${
-            rawIdTrimmed.replace(/^#?(YC-CUST-|YC-)?/i, "") ||
-            Math.floor(1000 + Math.random() * 9000)
-          }`;
+        : generateCustOrderId();
+
+      setOrderId(cleanCustOrderId);
+
+      // If opened from a catalog product (e.g. #YC-5) and no extra items were picked,
+      // automatically attach that product as the order_item.
+      const catalogProdId =
+        existing && !isExistingCustOrder
+          ? Number(String(existing.id).replace(/^#YC-/i, ""))
+          : null;
+
+      const effectiveOrderItems: OrderProductItem[] =
+        selectedOrderItems.length > 0
+          ? selectedOrderItems
+          : catalogProdId && Number.isFinite(catalogProdId)
+          ? [
+              {
+                productId: catalogProdId,
+                name: title.trim() || existing!.title,
+                quantity: 1,
+                unitPrice: Number(price) || existing!.price || 0,
+              },
+            ]
+          : [];
 
       const customerOrderPayload: Order = {
         id: cleanCustOrderId,
@@ -349,6 +592,8 @@ export default function AdminEditOrderPage() {
         customerEmail: customerEmail.trim(),
         zoneId,
         street: street.trim(),
+        orderItems: effectiveOrderItems,
+        materialsUsed: selectedMaterials,
         payment,
         paymentDate:
           paymentDate.trim() || new Date().toISOString().split("T")[0],
@@ -361,7 +606,9 @@ export default function AdminEditOrderPage() {
         toast.success(`Order ${cleanCustOrderId} updated!`);
       } else {
         await addOrder(customerOrderPayload);
-        toast.success(`Order ${cleanCustOrderId} added to Order List!`);
+        toast.success(
+          `Order ${cleanCustOrderId} saved with ${effectiveOrderItems.length} item(s) and ${selectedMaterials.length} material(s)!`
+        );
       }
 
       navigate("/admin/order-list");
@@ -416,7 +663,7 @@ export default function AdminEditOrderPage() {
           </h1>
           <p className="font-['Roboto',sans-serif] text-[20px] text-white/75">
             {isExistingCustOrder
-              ? "Update customer contact, delivery zone, quoted price, and fulfillment stage."
+              ? "Update customer contact, delivery zone, order items, and materials."
               : "Save to catalog (Available/Preorder) or create a manual customer order."}
           </p>
         </div>
@@ -623,8 +870,11 @@ export default function AdminEditOrderPage() {
               <label className={labelCls}>Order / Item ID</label>
               <input
                 value={orderId}
-                onChange={(e) => setOrderId(e.target.value)}
-                placeholder="#YC-CUST-1001"
+                onChange={(e) => {
+                  setHasManualIdEdit(true);
+                  setOrderId(e.target.value);
+                }}
+                placeholder="#YC-23"
                 className={inputCls}
               />
             </div>
@@ -633,7 +883,7 @@ export default function AdminEditOrderPage() {
               <label className={labelCls}>Customer Name</label>
               <input
                 value={customer}
-                onChange={(e) => setCustomer(e.target.value)}
+                onChange={(e) => handleCustomerNameChange(e.target.value)}
                 placeholder="Customer full name"
                 className={inputCls}
               />
@@ -737,6 +987,183 @@ export default function AdminEditOrderPage() {
               className="w-full px-4 py-3 bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[10px] font-['Roboto',sans-serif] text-[15px] text-white outline-none focus:border-[#ca498c]/60 resize-none"
             />
           </div>
+        </div>
+      </div>
+
+      {/* Order Items (`order_item`) & Materials (`order_item_material`) Builder */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 mb-6">
+        {/* Left: Catalog Products -> `order_item` */}
+        <div className="bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[15px] p-6 flex flex-col gap-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="font-['Roboto',sans-serif] font-bold text-[20px] text-white/90 flex items-center gap-2">
+                <ShoppingBag className="w-5 h-5 text-[#ca498c]" />
+                Additional Catalog Items (Optional)
+              </h2>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+            <select
+              value={pickerProductId}
+              onChange={(e) => setPickerProductId(e.target.value)}
+              className="flex-1 min-w-0 h-[46px] px-3 bg-black/40 border border-white/25 rounded-[10px] text-sm text-white outline-none focus:border-[#ca498c]"
+            >
+              {products.map((p) => (
+                <option key={p.id} value={String(p.id)} className="bg-[#140e11]">
+                  {p.name} — ₱{p.price}
+                </option>
+              ))}
+            </select>
+            <input
+              type="number"
+              min={1}
+              value={pickerProductQty}
+              onChange={(e) =>
+                setPickerProductQty(Math.max(1, Number(e.target.value)))
+              }
+              className="w-20 h-[46px] px-3 bg-black/40 border border-white/25 rounded-[10px] text-sm text-white text-center outline-none focus:border-[#ca498c]"
+            />
+            <button
+              type="button"
+              onClick={handleAddOrderItem}
+              className="h-[46px] px-4 bg-[#ca498c] hover:bg-[#b83d7a] rounded-[10px] text-sm font-semibold text-white flex items-center gap-1.5 cursor-pointer flex-shrink-0"
+            >
+              <Plus className="w-4 h-4" /> Add Item
+            </button>
+          </div>
+
+          {selectedOrderItems.length === 0 ? (
+            <div className="py-6 text-center text-xs text-white/40 border border-dashed border-white/15 rounded-[12px]">
+              No catalog products attached yet.
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {selectedOrderItems.map((item) => (
+                <div
+                  key={item.productId}
+                  className="flex items-center justify-between gap-3 px-4 py-3 rounded-[12px] bg-white/[0.03] border border-white/10"
+                >
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-white truncate">
+                      {item.name}
+                    </p>
+                    <p className="text-xs text-white/50">
+                      ₱{item.unitPrice} each • Subtotal: ₱
+                      {(item.quantity * item.unitPrice).toLocaleString()}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 flex-shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleUpdateOrderItemQty(item.productId, -1)}
+                      className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                    >
+                      <Minus className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="text-sm font-semibold w-6 text-center">
+                      {item.quantity}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleUpdateOrderItemQty(item.productId, 1)}
+                      className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Right: Materials Used -> `order_item_material` */}
+        <div className="bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[15px] p-6 flex flex-col gap-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="font-['Roboto',sans-serif] font-bold text-[20px] text-white/90 flex items-center gap-2">
+                <Layers className="w-5 h-5 text-[#ca498c]" />
+                Materials Used (Inventory Stock)
+              </h2>
+              <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-white/10 text-white/60">
+                Optional
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+            <select
+              value={pickerMaterialId}
+              onChange={(e) => setPickerMaterialId(e.target.value)}
+              className="flex-1 min-w-0 h-[46px] px-3 bg-black/40 border border-white/25 rounded-[10px] text-sm text-white outline-none focus:border-[#ca498c]"
+            >
+              {inventory.map((m) => (
+                <option key={m.id} value={String(m.id)} className="bg-[#140e11]">
+                  {m.name} (Stock: {m.stock} {m.unit})
+                </option>
+              ))}
+            </select>
+            <input
+              type="number"
+              min={1}
+              value={pickerMaterialQty}
+              onChange={(e) =>
+                setPickerMaterialQty(Math.max(1, Number(e.target.value)))
+              }
+              className="w-20 h-[46px] px-3 bg-black/40 border border-white/25 rounded-[10px] text-sm text-white text-center outline-none focus:border-[#ca498c]"
+            />
+            <button
+              type="button"
+              onClick={handleAddMaterialItem}
+              className="h-[46px] px-4 bg-[#ca498c] hover:bg-[#b83d7a] rounded-[10px] text-sm font-semibold text-white flex items-center gap-1.5 cursor-pointer flex-shrink-0"
+            >
+              <Plus className="w-4 h-4" /> Add Material
+            </button>
+          </div>
+
+          {selectedMaterials.length === 0 ? (
+            <div className="py-6 text-center text-xs text-white/40 border border-dashed border-white/15 rounded-[12px]">
+              No materials attached yet.
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {selectedMaterials.map((mat) => (
+                <div
+                  key={mat.materialId}
+                  className="flex items-center justify-between gap-3 px-4 py-3 rounded-[12px] bg-white/[0.03] border border-white/10"
+                >
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-white truncate">
+                      {mat.name}
+                    </p>
+                    <p className="text-xs text-white/50">
+                      {mat.quantity} {mat.unit}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 flex-shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleUpdateMaterialQty(mat.materialId, -1)}
+                      className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                    >
+                      <Minus className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="text-sm font-semibold w-6 text-center">
+                      {mat.quantity}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleUpdateMaterialQty(mat.materialId, 1)}
+                      className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 

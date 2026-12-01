@@ -116,6 +116,7 @@ export type CustomOrderSubmission = {
   price: number;
   category: string;
   size: string;
+  color?: string;
   themeInput?: string;
   description: string;
   definition: string;
@@ -143,6 +144,7 @@ type ImageOrders = Record<number, number[]>;
 
 interface AppDataContextValue {
   products: Product[];
+  nextCatalogProductId: string;
   getPrimaryImageIndex: (productId: number) => number;
   setPrimaryImage: (productId: number, imgIndex: number) => void;
 
@@ -169,11 +171,9 @@ interface AppDataContextValue {
   updateCustomizedMaterial: (id: string, patch: Partial<CustomizedMaterial>) => Promise<void>;
   deleteCustomizedMaterial: (id: string) => Promise<void>;
 
-  // Photobooth QR & Session DB Functions
   savePhotoboothQrCode: (params: PhotoboothQrRecord) => Promise<void>;
   logPhotoboothActivity: (shareCode?: string) => Promise<void>;
 
-  // AI Chat Session & Message DB Functions
   createChatSession: () => Promise<number | null>;
   logChatMessage: (sessionId: number | null, sender: "Customer" | "AI", messageText: string) => Promise<void>;
 }
@@ -354,6 +354,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
   const stored = loadFromStorage();
 
   const [products, setProducts] = useState<Product[]>(SEED_PRODUCTS);
+  const [nextCatalogProductId, setNextCatalogProductId] = useState<string>("");
   const [deliveryZones, setDeliveryZones] = useState<DeliveryZone[]>(SEED_DELIVERY_ZONES);
   const [imageOrders, setImageOrders] = useState<ImageOrders>(stored?.imageOrders ?? {});
   const [orders, setOrders] = useState<Order[]>([]);
@@ -412,11 +413,18 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
               material(material_id, item_name, unit, unit_price)
             )
           ),
-          order_item(
+          order_item!order_item_order_id_fkey(
+            order_id,
             product_id,
             quantity,
             unit_price,
             product(product_name, category(category_name))
+          ),
+          order_item_material(
+            order_id,
+            product_id,
+            material_id,
+            material(material_id, item_name, unit, unit_price)
           )
         `)
         .order("order_date", { ascending: false }),
@@ -438,52 +446,63 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
     // 1. Products (feeds storefront `products` AND Admin Product Catalog)
     let catalogAsOrders: Order[] = [];
-    if (!prodErr && prodData && prodData.length > 0) {
-      setProducts(
-        prodData.map((p: any) => {
+    if (!prodErr && prodData) {
+      const maxProdId = prodData.reduce(
+        (max: number, p: any) => Math.max(max, Number(p.product_id) || 0),
+        0
+      );
+      setNextCatalogProductId(`#YC-${maxProdId + 1}`);
+
+      if (prodData.length > 0) {
+        setProducts(
+          prodData.map((p: any) => {
+            const catName = p.category?.category_name || "Bouquets";
+            const inStock = (p.stock_quantity ?? 0) > 0 && p.is_visible !== false;
+            return {
+              id: p.product_id,
+              name: p.product_name,
+              price: Number(p.price ?? 0),
+              category: catName,
+              status: inStock ? "Available" : "Sold Out",
+              image: p.image_url || imgExampleImage,
+              description: p.description || "Handmade fuzzy-wire craft by Yuri's Craft.",
+              bouquetType: `${catName} Arrangement`,
+              size: "Standard",
+            };
+          })
+        );
+
+        catalogAsOrders = prodData.map((p: any) => {
           const catName = p.category?.category_name || "Bouquets";
-          const inStock = (p.stock_quantity ?? 0) > 0 && p.is_visible !== false;
+          const qty = Number(p.stock_quantity ?? 0);
+          const catalogStatus: CatalogStatus =
+            p.is_visible === false
+              ? "Out of Stock"
+              : qty > 0
+              ? "Available"
+              : "Preorder";
+
           return {
-            id: p.product_id,
-            name: p.product_name,
+            id: `#YC-${p.product_id}`,
+            title: p.product_name,
             price: Number(p.price ?? 0),
             category: catName,
-            status: inStock ? "Available" : "Sold Out",
-            image: p.image_url || imgExampleImage,
-            description: p.description || "Handmade fuzzy-wire craft by Yuri's Craft.",
-            bouquetType: `${catName} Arrangement`,
-            size: "Standard",
+            status: catalogStatus,
+            description: p.description || "",
+            definition: `Stock: ${qty} pcs`,
+            customer: "",
+            payment: "GCASH",
+            paymentDate: new Date().toISOString().split("T")[0],
+            notes: "",
+            images: p.image_url ? [p.image_url] : [],
           };
-        })
-      );
-
-      catalogAsOrders = prodData.map((p: any) => {
-        const catName = p.category?.category_name || "Bouquets";
-        const qty = Number(p.stock_quantity ?? 0);
-        const catalogStatus: CatalogStatus =
-          p.is_visible === false
-            ? "Out of Stock"
-            : qty > 0
-            ? "Available"
-            : "Preorder";
-
-        return {
-          id: `#YC-${p.product_id}`,
-          title: p.product_name,
-          price: Number(p.price ?? 0),
-          category: catName,
-          status: catalogStatus,
-          description: p.description || "",
-          definition: `Stock: ${qty} pcs`,
-          customer: "",
-          payment: "GCASH",
-          paymentDate: new Date().toISOString().split("T")[0],
-          notes: "",
-          images: p.image_url ? [p.image_url] : [],
-        };
-      });
+        });
+      } else {
+        setProducts(SEED_PRODUCTS);
+      }
     } else {
       setProducts(SEED_PRODUCTS);
+      setNextCatalogProductId(`#YC-${SEED_PRODUCTS.length + 1}`);
     }
 
     // 2. Delivery Zones
@@ -506,24 +525,44 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         const zone = row.delivery_zone;
         const inq = row.customization_inquiry;
         const items = row.order_item || [];
+        const oimRows = row.order_item_material || [];
         const inqMats = inq?.inquiry_material || [];
 
         const mappedOrderItems: OrderProductItem[] = items.map((it: any) => ({
-          productId: it.product_id,
+          productId: Number(it.product_id),
           name: it.product?.product_name || `Product #${it.product_id}`,
           quantity: Number(it.quantity || 1),
           unitPrice: Number(it.unit_price || 0),
         }));
 
-        const mappedMaterials: OrderMaterialItem[] = inqMats
-          .filter((im: any) => im.material)
-          .map((im: any) => ({
-            materialId: im.material.material_id,
-            name: im.material.item_name,
-            quantity: Number(im.quantity || 1),
-            unit: im.material.unit || "pcs",
-            unitPrice: Number(im.material.unit_price || 0),
-          }));
+        // Collect materials from `order_item_material` (or fallback to `inquiry_material`)
+        const matMap = new Map<number, OrderMaterialItem>();
+        for (const oim of oimRows) {
+          if (!oim.material) continue;
+          const mId = Number(oim.material.material_id);
+          const existingMat = matMap.get(mId);
+          matMap.set(mId, {
+            materialId: mId,
+            name: oim.material.item_name,
+            quantity: (existingMat?.quantity || 0) + 1,
+            unit: oim.material.unit || "pcs",
+            unitPrice: Number(oim.material.unit_price || 0),
+          });
+        }
+        if (matMap.size === 0) {
+          for (const im of inqMats) {
+            if (!im.material) continue;
+            const mId = Number(im.material.material_id);
+            matMap.set(mId, {
+              materialId: mId,
+              name: im.material.item_name,
+              quantity: Number(im.quantity || 1),
+              unit: im.material.unit || "pcs",
+              unitPrice: Number(im.material.unit_price || 0),
+            });
+          }
+        }
+        const mappedMaterials: OrderMaterialItem[] = Array.from(matMap.values());
 
         const itemTotal = mappedOrderItems.reduce(
           (sum, it) => sum + it.quantity * it.unitPrice,
@@ -687,6 +726,8 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     const channel = supabase
       .channel("fazzyu-3nf-realtime")
       .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, () => fetchAllNormalizedData())
+      .on("postgres_changes", { event: "*", schema: "public", table: "order_item" }, () => fetchAllNormalizedData())
+      .on("postgres_changes", { event: "*", schema: "public", table: "order_item_material" }, () => fetchAllNormalizedData())
       .on("postgres_changes", { event: "*", schema: "public", table: "customization_inquiry" }, () => fetchAllNormalizedData())
       .on("postgres_changes", { event: "*", schema: "public", table: "product" }, () => fetchAllNormalizedData())
       .on("postgres_changes", { event: "*", schema: "public", table: "material" }, () => fetchAllNormalizedData())
@@ -799,6 +840,74 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
     if (error) throw error;
     return inserted.customer_id;
+  }
+
+  // Sync `order_item` (order_id, product_id, quantity, unit_price)
+  // and `order_item_material` (order_id, product_id, material_id)
+  async function syncOrderItemsAndMaterials(
+    targetOrderId: string,
+    items: OrderProductItem[],
+    materials: OrderMaterialItem[]
+  ): Promise<void> {
+    const { error: delMatErr } = await supabase
+      .from("order_item_material")
+      .delete()
+      .eq("order_id", targetOrderId);
+    if (delMatErr) throw delMatErr;
+
+    const { error: delItemErr } = await supabase
+      .from("order_item")
+      .delete()
+      .eq("order_id", targetOrderId);
+    if (delItemErr) throw delItemErr;
+
+    const validItems = (items || []).filter(
+      (it) => Number.isFinite(it.productId) && it.productId > 0 && it.quantity > 0
+    );
+    const validMats = (materials || []).filter(
+      (m) => Number.isFinite(m.materialId) && m.materialId > 0 && m.quantity > 0
+    );
+
+    let itemsToInsert = [...validItems];
+    if (itemsToInsert.length === 0 && validMats.length > 0 && products.length > 0) {
+      itemsToInsert = [
+        {
+          productId: products[0].id,
+          name: products[0].name,
+          quantity: 1,
+          unitPrice: products[0].price,
+        },
+      ];
+    }
+
+    if (itemsToInsert.length > 0) {
+      const { error: itemErr } = await supabase.from("order_item").insert(
+        itemsToInsert.map((item) => ({
+          order_id: targetOrderId,
+          product_id: item.productId,
+          quantity: item.quantity,
+          unit_price: Math.max(0, Number(item.unitPrice || 0)),
+        }))
+      );
+      if (itemErr) throw itemErr;
+    }
+
+    const primaryProductId = itemsToInsert[0]?.productId;
+    if (primaryProductId && validMats.length > 0) {
+      const uniqueMaterialIds = Array.from(
+        new Set(validMats.map((m) => m.materialId))
+      );
+      const { error: matErr } = await supabase
+        .from("order_item_material")
+        .insert(
+          uniqueMaterialIds.map((materialId) => ({
+            order_id: targetOrderId,
+            product_id: primaryProductId,
+            material_id: materialId,
+          }))
+        );
+      if (matErr) throw matErr;
+    }
   }
 
   async function adjustInventoryForOrder(
@@ -916,13 +1025,14 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       );
 
     if (validMaterials.length > 0) {
-      await supabase.from("inquiry_material").insert(
+      const { error: imErr } = await supabase.from("inquiry_material").insert(
         validMaterials.map((m) => ({
           inquiry_id: inquiryId,
           material_id: m.materialId,
           quantity: m.quantity,
         }))
       );
+      if (imErr) throw imErr;
     }
 
     if (payload.images.length > 0) {
@@ -957,6 +1067,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         ? payload.customerAddress.slice(0, 100)
         : null,
       size: payload.size || null,
+      color: payload.color ? payload.color.slice(0, 60) : null,
       addon: payload.themeInput ? payload.themeInput.slice(0, 60) : null,
       notes: payload.notes ? payload.notes.trim() : null,
     });
@@ -965,7 +1076,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     await fetchAllNormalizedData();
   }
 
-  // Insert either a Catalog Product (`product` table) or a Customer Order (`orders` table)
+  // Insert either a Catalog Product (`product` table) or a Customer Order (`orders` + `order_item` + `order_item_material`)
   async function addOrder(o: Order) {
     const isCatalogProduct =
       !o.customer?.trim() && !o.id.trim().toUpperCase().startsWith("#YC-CUST-");
@@ -1056,11 +1167,17 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     });
 
     if (orderErr) throw orderErr;
+
+    await syncOrderItemsAndMaterials(
+      validOrderId,
+      o.orderItems || [],
+      o.materialsUsed || []
+    );
+
     await fetchAllNormalizedData();
   }
 
   async function updateOrder(id: string, patch: Partial<Order>) {
-    // 1. Check if this is a Catalog Product (`#YC-<product_id>`)
     const catalogProductId = extractCatalogProductId(id);
     if (catalogProductId !== null) {
       const prodPatch: Record<string, any> = {};
@@ -1102,7 +1219,6 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       return;
     }
 
-    // 2. Otherwise update a Customer Order (`orders` table)
     const currentOrder = orders.find((o) => o.id === id);
 
     const { data: existingRow, error: fetchErr } = await supabase
@@ -1128,7 +1244,16 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
     let nextStockDeducted = existingMeta.stockDeducted;
 
-    if (currentOrder && patch.status !== undefined) {
+    const effectiveOrder: Order | undefined = currentOrder
+      ? {
+          ...currentOrder,
+          ...patch,
+          orderItems: patch.orderItems ?? currentOrder.orderItems,
+          materialsUsed: patch.materialsUsed ?? currentOrder.materialsUsed,
+        }
+      : undefined;
+
+    if (effectiveOrder && patch.status !== undefined) {
       const enteringActive =
         ACTIVE_STOCK_STATUSES.has(nextDbStatus) && !existingMeta.stockDeducted;
       const enteringCancelled =
@@ -1145,7 +1270,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
         if (rpcError) {
           if (rpcError.code === "42883" || rpcError.code === "PGRST202") {
-            await adjustInventoryForOrder(currentOrder, "deduct");
+            await adjustInventoryForOrder(effectiveOrder, "deduct");
           } else {
             throw rpcError;
           }
@@ -1162,7 +1287,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
         if (rpcError) {
           if (rpcError.code === "42883" || rpcError.code === "PGRST202") {
-            await adjustInventoryForOrder(currentOrder, "restore");
+            await adjustInventoryForOrder(effectiveOrder, "restore");
           } else {
             throw rpcError;
           }
@@ -1284,6 +1409,15 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
     if (error) throw error;
 
+    const finalOrderId = orderPatch.order_id || id;
+    if (patch.orderItems !== undefined || patch.materialsUsed !== undefined) {
+      await syncOrderItemsAndMaterials(
+        finalOrderId,
+        patch.orderItems ?? currentOrder?.orderItems ?? [],
+        patch.materialsUsed ?? currentOrder?.materialsUsed ?? []
+      );
+    }
+
     if (targetInquiryId) {
       const inqPatch: Record<string, any> = {};
       if (patch.title !== undefined)
@@ -1336,7 +1470,10 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       .eq("order_id", id)
       .maybeSingle();
 
+    await supabase.from("order_item_material").delete().eq("order_id", id);
+    await supabase.from("order_item").delete().eq("order_id", id);
     await supabase.from("orders").delete().eq("order_id", id);
+
     if (row?.inquiry_id) {
       await supabase
         .from("customization_inquiry")
@@ -1563,6 +1700,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     <AppDataContext.Provider
       value={{
         products,
+        nextCatalogProductId,
         getPrimaryImageIndex,
         setPrimaryImage,
         deliveryZones,

@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router";
-import { Search, Copy } from "lucide-react";
-import { toast } from "sonner";
+import { Search } from "lucide-react";
 import { useAppData, type Order } from "@/app/context/AppDataContext";
 
 const CATALOG_ONLY_STATUSES = new Set(["Available", "Preorder", "Out of Stock"]);
@@ -23,12 +22,11 @@ function getOrderBadgeClass(status: Order["status"]): string {
 }
 
 export default function AdminOrderListPage() {
-  const { orders, addOrder } = useAppData();
+  const { orders } = useAppData();
   const navigate = useNavigate();
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("All");
   const [paymentFilter, setPaymentFilter] = useState("All");
-  const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
 
   const customerOrders = orders.filter((o) => {
     const isCustId = o.id.trim().toUpperCase().startsWith("#YC-CUST-");
@@ -60,58 +58,6 @@ export default function AdminOrderListPage() {
 
     return matchesSearch && matchesStatus && matchesPayment;
   });
-
-  async function handleDuplicateOrder(e: React.MouseEvent, sourceOrder: Order) {
-    e.stopPropagation();
-
-    const nextCustomer = window.prompt(
-      `Duplicate "${sourceOrder.title}" for a different customer.\nEnter new customer name:`,
-      ""
-    );
-
-    if (nextCustomer === null) return;
-    const trimmedCustomer = nextCustomer.trim();
-
-    if (!trimmedCustomer) {
-      toast.error("Please enter a customer name.");
-      return;
-    }
-
-    if (
-      trimmedCustomer.toLowerCase() ===
-      (sourceOrder.customer ?? "").trim().toLowerCase()
-    ) {
-      toast.error("Enter a different customer name to duplicate this order.");
-      return;
-    }
-
-    setDuplicatingId(sourceOrder.id);
-    try {
-      const clonedOrder: Order = {
-        ...sourceOrder,
-        id: `#YC-CUST-${Math.floor(1000 + Math.random() * 9000)}`,
-        customer: trimmedCustomer,
-        customerPhone: "",
-        customerEmail: "",
-        status: "Pending",
-        paymentStatus: "Unpaid",
-        paymentDate: new Date().toISOString().split("T")[0],
-        images: [...(sourceOrder.images ?? [])],
-      };
-
-      await addOrder(clonedOrder);
-      toast.success(
-        `Duplicated order for ${trimmedCustomer} (${clonedOrder.id}).`
-      );
-    } catch (err: any) {
-      console.error("Duplicate error:", err);
-      toast.error(
-        err?.message ? `Database error: ${err.message}` : "Failed to duplicate order."
-      );
-    } finally {
-      setDuplicatingId(null);
-    }
-  }
 
   return (
     <div className="text-white">
@@ -162,15 +108,14 @@ export default function AdminOrderListPage() {
       </div>
 
       <div className="bg-[#140e11] border border-white/15 rounded-[16px] overflow-hidden shadow-xl">
-        <div className="grid grid-cols-8 px-6 py-4 border-b border-white/10 text-xs font-medium text-white/50 uppercase tracking-wider">
+        <div className="grid grid-cols-7 px-6 py-4 border-b border-white/10 text-xs font-medium text-white/50 uppercase tracking-wider">
           <span>Order ID</span>
           <span>Customer</span>
           <span>Arrangement</span>
           <span>Price</span>
           <span>Payment</span>
           <span>Date</span>
-          <span>Status</span>
-          <span className="text-right">Action</span>
+          <span className="text-right">Status</span>
         </div>
 
         {filteredOrders.length === 0 ? (
@@ -193,7 +138,7 @@ export default function AdminOrderListPage() {
                       `/admin/order-list/${encodeURIComponent(order.id)}`
                     )
                   }
-                  className="grid grid-cols-8 px-6 py-4 items-center text-sm text-white/90 hover:bg-white/5 transition-colors cursor-pointer"
+                  className="grid grid-cols-7 px-6 py-4 items-center text-sm text-white/90 hover:bg-white/5 transition-colors cursor-pointer"
                 >
                   <span className="font-medium text-[#ca498c]">{order.id}</span>
                   <div className="pr-2">
@@ -223,7 +168,7 @@ export default function AdminOrderListPage() {
                     </span>
                   </div>
                   <span>{order.paymentDate || "N/A"}</span>
-                  <span>
+                  <div className="flex justify-end">
                     <span
                       className={`px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap ${getOrderBadgeClass(
                         displayStatus
@@ -231,17 +176,6 @@ export default function AdminOrderListPage() {
                     >
                       {displayStatus}
                     </span>
-                  </span>
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      disabled={duplicatingId === order.id}
-                      onClick={(e) => handleDuplicateOrder(e, order)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-[#ca498c]/30 text-xs font-medium text-white transition-colors cursor-pointer disabled:opacity-50"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                      {duplicatingId === order.id ? "Copying..." : "Duplicate"}
-                    </button>
                   </div>
                 </div>
               );
