@@ -1,41 +1,88 @@
 import { useState, useRef } from "react";
-import { Plus, Trash2, Pencil, Upload, Loader2, Image as ImageIcon } from "lucide-react";
+import { useNavigate } from "react-router";
+import {
+  Plus,
+  Pencil,
+  Trash2,
+  X,
+  Upload,
+  Loader2,
+  Package,
+} from "lucide-react";
 import { toast } from "sonner";
-import { useAppData, supabase, type CustomizedMaterial } from "@/app/context/AppDataContext";
-import { AdminDropdown } from "@/app/components/admin/AdminDropdown";
+import {
+  useAppData,
+  supabase,
+  type CustomizedMaterial,
+} from "@/app/context/AppDataContext";
 
 export default function AdminCustomMaterialsPage() {
-  const { customizedMaterials, addCustomizedMaterial, updateCustomizedMaterial, deleteCustomizedMaterial } = useAppData();
-  
+  const {
+    customizedMaterials,
+    inventory,
+    addCustomizedMaterial,
+    updateCustomizedMaterial,
+    deleteCustomizedMaterial,
+  } = useAppData();
+  const navigate = useNavigate();
+
+  const [tab, setTab] = useState<"flower" | "wrapper">("flower");
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editing, setEditing] = useState<CustomizedMaterial | null>(null);
+
   const [name, setName] = useState("");
-  const [category, setCategory] = useState<"flower" | "wrapper">("flower");
   const [price, setPrice] = useState("");
   const [image, setImage] = useState("");
-  const [editingId, setEditingId] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  async function handleImageUpload(e: React.ChangeEvent<HTMLInputElement>) {
+  const filtered = customizedMaterials.filter((m) => m.category === tab);
+
+  function openAdd() {
+    setEditing(null);
+    setName("");
+    setPrice("");
+    setImage("");
+    setModalOpen(true);
+  }
+
+  function openEdit(item: CustomizedMaterial) {
+    setEditing(item);
+    setName(item.name);
+    setPrice(String(item.price));
+    setImage(item.image ?? "");
+    setModalOpen(true);
+  }
+
+  async function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
 
     setIsUploading(true);
     try {
-      const fileExt = file.name.split('.').pop();
-      const fileName = `material-${Date.now()}.${fileExt}`;
-      const filePath = `materials/${fileName}`;
+      const fileExt = file.name.split(".").pop() || "png";
+      const fileName = `material-${Date.now()}-${Math.random()
+        .toString(36)
+        .substring(2, 7)}.${fileExt}`;
 
       const { error: uploadError } = await supabase.storage
-        .from('images')
-        .upload(filePath, file);
+        .from("images")
+        .upload(fileName, file, { upsert: true });
 
-      if (uploadError) throw uploadError;
-
-      const { data } = supabase.storage.from('images').getPublicUrl(filePath);
-      setImage(data.publicUrl);
-      toast.success("Image uploaded successfully.");
-    } catch (error) {
-      console.error("Upload error:", error);
+      if (uploadError) {
+        console.warn("Storage fallback:", uploadError.message);
+        const reader = new FileReader();
+        reader.onload = () => setImage(reader.result as string);
+        reader.readAsDataURL(file);
+      } else {
+        const {
+          data: { publicUrl },
+        } = supabase.storage.from("images").getPublicUrl(fileName);
+        setImage(publicUrl);
+        toast.success("Image uploaded!");
+      }
+    } catch {
       toast.error("Failed to upload image.");
     } finally {
       setIsUploading(false);
@@ -44,159 +91,308 @@ export default function AdminCustomMaterialsPage() {
   }
 
   async function handleSave() {
-    if (!name.trim() || !price) {
-      toast.error("Please fill in item name and price.");
+    if (!name.trim()) {
+      toast.error("Material name is required.");
+      return;
+    }
+    const numPrice = parseFloat(price);
+    if (isNaN(numPrice) || numPrice < 0) {
+      toast.error("Please enter a valid price.");
       return;
     }
 
-    if (editingId) {
-      await updateCustomizedMaterial(editingId, { name, category, price: Number(price), image });
-      toast.success("Material updated successfully.");
-      setEditingId(null);
-    } else {
-      await addCustomizedMaterial({
-        id: `mat-${Date.now()}`,
-        name,
-        category,
-        price: Number(price),
-        image,
-      });
-      toast.success("New material added to shop customizer.");
+    setIsSaving(true);
+    try {
+      if (editing) {
+        await updateCustomizedMaterial(editing.id, {
+          name: name.trim(),
+          price: numPrice,
+          image: image.trim() || undefined,
+        });
+        toast.success(`Updated "${name.trim()}".`);
+      } else {
+        await addCustomizedMaterial({
+          id: `mat-${Date.now()}`,
+          name: name.trim(),
+          category: tab,
+          price: numPrice,
+          image: image.trim() || undefined,
+        });
+        toast.success(
+          `Added "${name.trim()}" to ${
+            tab === "flower" ? "Flowers" : "Wrappers"
+          }!`
+        );
+      }
+      setModalOpen(false);
+    } catch (err: any) {
+      console.error("Failed to save material:", err);
+      toast.error(err?.message || "Failed to save material.");
+    } finally {
+      setIsSaving(false);
     }
-
-    // Reset form
-    setName("");
-    setPrice("");
-    setImage("");
   }
 
-  function handleEdit(item: CustomizedMaterial) {
-    setEditingId(item.id);
-    setName(item.name);
-    setCategory(item.category);
-    setPrice(String(item.price));
-    setImage(item.image || "");
+  async function handleDelete(item: CustomizedMaterial) {
+    try {
+      await deleteCustomizedMaterial(item.id);
+      toast.success(`Removed "${item.name}".`);
+    } catch (err: any) {
+      console.error("Failed to delete material:", err);
+      toast.error(err?.message || "Failed to remove material.");
+    }
   }
 
   return (
     <div className="text-white">
-      <h1 className="font-serif text-[56px] text-white leading-tight mb-1">
-        Customized Materials
-      </h1>
-      <p className="font-sans text-[18px] text-white/70 mb-8">
-        Add, edit prices, or delete flowers and wrappers available in the shop customizer.
-      </p>
-
-      {/* Add / Edit Form Panel */}
-      <div className="bg-[#140e11] border border-white/20 rounded-[20px] p-6 mb-10 max-w-3xl">
-        <h2 className="font-serif text-xl mb-4">{editingId ? "Edit Material" : "Add New Material"}</h2>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
-          <div>
-            <label className="block text-sm text-white/70 mb-1">Name</label>
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="e.g. Sunflower"
-              className="w-full h-12 px-4 bg-black/40 border border-white/20 rounded-[10px] text-white outline-none focus:border-[#ca498c]"
-            />
-          </div>
-          <div>
-            <label className="block text-sm text-white/70 mb-1">Type</label>
-            <AdminDropdown
-              options={["flower", "wrapper"]}
-              value={category}
-              onChange={(v) => setCategory(v as "flower" | "wrapper")}
-            />
-          </div>
-          <div>
-            <label className="block text-sm text-white/70 mb-1">Price (₱)</label>
-            <input
-              type="number"
-              value={price}
-              onChange={(e) => setPrice(e.target.value)}
-              placeholder="0"
-              className="w-full h-12 px-4 bg-black/40 border border-white/20 rounded-[10px] text-white outline-none focus:border-[#ca498c]"
-            />
-          </div>
+      {/* Header */}
+      <div className="flex flex-wrap items-start justify-between gap-4 mb-8">
+        <div>
+          <h1 className="font-['Crimson_Text',serif] text-[56px] text-white leading-tight">
+            Customized Materials
+          </h1>
+          <p className="font-['Roboto',sans-serif] text-[20px] text-white/75">
+            Manage flower types and wrapper options available in the customer customizer (linked to Inventory stock).
+          </p>
         </div>
 
-        {/* Image Upload Section */}
-        <div className="mb-6">
-          <label className="block text-sm text-white/70 mb-2">Material Image</label>
-          <div className="flex items-center gap-4">
-            {image ? (
-              <div className="relative w-20 h-20 rounded-[10px] overflow-hidden border border-white/20">
-                <img src={image} alt="Preview" className="w-full h-full object-cover" />
+        <button
+          type="button"
+          onClick={openAdd}
+          className="h-[64px] px-7 bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[15px] flex items-center gap-3 font-['Roboto',sans-serif] font-medium text-[20px] text-white/85 hover:border-[#ca498c]/60 transition-colors cursor-pointer mt-2"
+        >
+          <Plus className="w-6 h-6" />
+          Add {tab === "flower" ? "Flower" : "Wrapper"}
+        </button>
+      </div>
+
+      {/* Category Tabs */}
+      <div className="flex items-center gap-3 mb-6">
+        <button
+          type="button"
+          onClick={() => setTab("flower")}
+          className={`h-[46px] px-6 rounded-[12px] border font-['Roboto',sans-serif] text-[16px] transition-colors cursor-pointer ${
+            tab === "flower"
+              ? "bg-[#ca498c]/20 border-[#ca498c]/60 text-white"
+              : "bg-[#140e11] border-[rgba(255,255,255,0.25)] text-white/60 hover:text-white"
+          }`}
+        >
+          Flowers (
+          {customizedMaterials.filter((m) => m.category === "flower").length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab("wrapper")}
+          className={`h-[46px] px-6 rounded-[12px] border font-['Roboto',sans-serif] text-[16px] transition-colors cursor-pointer ${
+            tab === "wrapper"
+              ? "bg-[#ca498c]/20 border-[#ca498c]/60 text-white"
+              : "bg-[#140e11] border-[rgba(255,255,255,0.25)] text-white/60 hover:text-white"
+          }`}
+        >
+          Wrappers (
+          {customizedMaterials.filter((m) => m.category === "wrapper").length})
+        </button>
+      </div>
+
+      {/* Grid of Materials */}
+      {filtered.length === 0 ? (
+        <div className="bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[15px] p-16 text-center text-white/40 font-['Roboto',sans-serif] text-[18px]">
+          No {tab === "flower" ? "flowers" : "wrappers"} added yet. Click &quot;Add{" "}
+          {tab === "flower" ? "Flower" : "Wrapper"}&quot; to get started.
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
+          {filtered.map((item) => {
+            const linkedInv = inventory.find((inv) => inv.id === item.id);
+            const stockCount = linkedInv?.stock ?? 0;
+
+            return (
+              <div
+                key={item.id}
+                className="bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[15px] p-5 flex flex-col justify-between gap-4 hover:border-[#ca498c]/40 transition-colors"
+              >
+                <div>
+                  <div className="w-full h-[140px] rounded-[10px] bg-white/5 border border-white/10 overflow-hidden flex items-center justify-center mb-4">
+                    {item.image ? (
+                      <img
+                        src={item.image}
+                        alt={item.name}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <span className="text-white/30 text-sm">No image</span>
+                    )}
+                  </div>
+                  <h3 className="font-['Roboto',sans-serif] font-semibold text-[18px] text-white">
+                    {item.name}
+                  </h3>
+                  <div className="flex items-center justify-between mt-1">
+                    <p className="font-['Roboto',sans-serif] text-[15px] text-[#ca498c]">
+                      ₱{item.price.toLocaleString()}
+                    </p>
+                    {linkedInv && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          navigate(
+                            `/admin/inventory/${encodeURIComponent(
+                              linkedInv.id
+                            )}/edit`
+                          )
+                        }
+                        className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium cursor-pointer ${
+                          stockCount === 0
+                            ? "bg-red-500/20 text-red-400"
+                            : stockCount <= 10
+                            ? "bg-amber-500/20 text-amber-300"
+                            : "bg-emerald-500/20 text-emerald-400"
+                        }`}
+                      >
+                        <Package className="w-3 h-3" />
+                        {stockCount} {linkedInv.unit}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 pt-2 border-t border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => openEdit(item)}
+                    className="flex-1 h-[38px] rounded-[8px] border border-white/20 flex items-center justify-center gap-1.5 text-xs text-white/80 hover:border-[#ca498c]/60 hover:text-white transition-colors cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDelete(item)}
+                    className="h-[38px] px-3 rounded-[8px] border border-white/20 flex items-center justify-center text-red-400 hover:border-red-500/50 transition-colors cursor-pointer"
+                    aria-label={`Delete ${item.name}`}
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Add/Edit Modal */}
+      {modalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          onClick={() => setModalOpen(false)}
+        >
+          <div
+            className="bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[18px] p-7 w-full max-w-[460px] flex flex-col gap-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="font-['Crimson_Text',serif] text-[30px] text-white">
+                {editing ? "Edit" : "Add"}{" "}
+                {tab === "flower" ? "Flower" : "Wrapper"}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setModalOpen(false)}
+                className="text-white/50 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-sm text-white/70 mb-1.5">Name</label>
+              <input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder={
+                  tab === "flower" ? "e.g. Tulip" : "e.g. Satin Ribbon Wrap"
+                }
+                className="w-full h-[46px] px-4 bg-black/40 border border-white/25 rounded-[10px] text-sm text-white outline-none focus:border-[#ca498c]/60"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm text-white/70 mb-1.5">
+                Price (₱)
+              </label>
+              <input
+                type="number"
+                min="0"
+                step="1"
+                value={price}
+                onChange={(e) => setPrice(e.target.value)}
+                placeholder="e.g. 45"
+                className="w-full h-[46px] px-4 bg-black/40 border border-white/25 rounded-[10px] text-sm text-white outline-none focus:border-[#ca498c]/60"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm text-white/70 mb-1.5">
+                Image (Optional)
+              </label>
+              <div className="flex gap-2">
+                <input
+                  value={image}
+                  onChange={(e) => setImage(e.target.value)}
+                  placeholder="Paste image URL or upload..."
+                  className="flex-1 h-[46px] px-4 bg-black/40 border border-white/25 rounded-[10px] text-sm text-white outline-none focus:border-[#ca498c]/60"
+                />
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={handleFile}
+                  className="hidden"
+                />
                 <button
-                  onClick={() => setImage("")}
-                  className="absolute top-1 right-1 bg-black/70 rounded-full p-1 hover:bg-red-500 transition-colors"
+                  type="button"
+                  disabled={isUploading}
+                  onClick={() => fileRef.current?.click()}
+                  className="h-[46px] px-3.5 bg-white/10 rounded-[10px] text-white/80 hover:bg-white/15 cursor-pointer disabled:opacity-50"
+                  title="Upload image"
                 >
-                  <Trash2 className="w-3 h-3 text-white" />
+                  {isUploading ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Upload className="w-4 h-4" />
+                  )}
                 </button>
               </div>
-            ) : (
-              <div className="w-20 h-20 rounded-[10px] border border-dashed border-white/30 flex items-center justify-center bg-black/20 text-white/40">
-                <ImageIcon className="w-6 h-6" />
-              </div>
-            )}
-            
-            <button
-              onClick={() => fileRef.current?.click()}
-              disabled={isUploading}
-              className="flex items-center gap-2 px-4 h-10 bg-white/10 hover:bg-white/20 rounded-[8px] text-sm text-white transition-colors disabled:opacity-50"
-            >
-              {isUploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
-              {isUploading ? "Uploading..." : "Upload Image"}
-            </button>
-            <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={handleImageUpload} />
-          </div>
-        </div>
-
-        <div className="flex gap-3">
-          <button
-            onClick={handleSave}
-            className="px-6 h-12 bg-[#ca498c] hover:bg-[#b83d7a] rounded-[10px] font-medium text-white transition-colors cursor-pointer"
-          >
-            {editingId ? "Update Material" : "+ Add Material"}
-          </button>
-          {editingId && (
-            <button
-              onClick={() => { setEditingId(null); setName(""); setPrice(""); setImage(""); }}
-              className="px-6 h-12 bg-white/10 hover:bg-white/20 rounded-[10px] text-white transition-colors cursor-pointer"
-            >
-              Cancel
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Materials List */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-        {customizedMaterials.map((mat) => (
-          <div key={mat.id} className="bg-[#140e11] border border-white/10 rounded-[16px] p-4 flex items-center gap-4">
-            <div className="w-16 h-16 rounded-[10px] overflow-hidden bg-black/40 border border-white/10 flex-shrink-0">
-              {mat.image ? (
-                <img src={mat.image} alt={mat.name} className="w-full h-full object-cover" />
-              ) : (
-                <div className="w-full h-full flex items-center justify-center text-white/30"><ImageIcon className="w-6 h-6" /></div>
+              {image && (
+                <img
+                  src={image}
+                  alt="Preview"
+                  className="mt-3 w-full h-[120px] object-cover rounded-[10px] border border-white/15"
+                />
               )}
             </div>
-            <div className="flex-1">
-              <span className="text-[10px] uppercase tracking-wider text-[#ca498c] font-bold">{mat.category}</span>
-              <h3 className="font-serif text-base text-white leading-tight mt-0.5">{mat.name}</h3>
-              <p className="text-sm text-white/70 font-serif">₱{mat.price}</p>
-            </div>
-            <div className="flex flex-col gap-2">
-              <button onClick={() => handleEdit(mat)} className="p-2 bg-white/10 hover:bg-white/20 rounded-lg text-white cursor-pointer transition-colors">
-                <Pencil className="w-4 h-4" />
+
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setModalOpen(false)}
+                disabled={isSaving}
+                className="h-[44px] px-5 rounded-[10px] border border-white/25 text-sm text-white/75 hover:border-white/50 cursor-pointer disabled:opacity-50"
+              >
+                Cancel
               </button>
-              <button onClick={() => deleteCustomizedMaterial(mat.id)} className="p-2 bg-red-500/20 hover:bg-red-500/40 rounded-lg text-red-300 cursor-pointer transition-colors">
-                <Trash2 className="w-4 h-4" />
+              <button
+                type="button"
+                onClick={handleSave}
+                disabled={isSaving || isUploading}
+                className="h-[44px] px-6 rounded-[10px] bg-[#ca498c] text-sm font-medium text-white hover:bg-[#b83d7a] cursor-pointer disabled:opacity-50 flex items-center gap-2"
+              >
+                {isSaving && <Loader2 className="w-4 h-4 animate-spin" />}
+                {isSaving ? "Saving..." : "Save"}
               </button>
             </div>
           </div>
-        ))}
-      </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -22,6 +22,7 @@ import AdminAddOrderPage from "./pages/admin/AdminAddOrderPage";
 import AdminEditOrderPage from "./pages/admin/AdminEditOrderPage";
 import AdminOrderListPage from "./pages/admin/AdminOrderListPage";
 import AdminOrderDetailPage from "./pages/admin/AdminOrderDetailPage";
+import AdminInquiriesPage from "./pages/admin/AdminInquiriesPage";
 import AdminInventoryPage from "./pages/admin/AdminInventoryPage";
 import AdminAddNewItemPage from "./pages/admin/AdminAddNewItemPage";
 import AdminEditItemPage from "./pages/admin/AdminEditItemPage";
@@ -80,6 +81,10 @@ export default function App() {
           <Route path="/admin/orders" element={<AdminShell><AdminAddEditPage /></AdminShell>} />
           <Route path="/admin/orders/new" element={<AdminShell><AdminAddOrderPage /></AdminShell>} />
           <Route path="/admin/orders/:id/edit" element={<AdminShell><AdminEditOrderPage /></AdminShell>} />
+          <Route path="/admin/add-edit" element={<AdminShell><AdminAddEditPage /></AdminShell>} />
+          <Route path="/admin/add-edit/new" element={<AdminShell><AdminEditOrderPage /></AdminShell>} />
+          <Route path="/admin/add-edit/:id" element={<AdminShell><AdminEditOrderPage /></AdminShell>} />
+          <Route path="/admin/inquiries" element={<AdminShell><AdminInquiriesPage /></AdminShell>} />
           <Route path="/admin/order-list" element={<AdminShell><AdminOrderListPage /></AdminShell>} />
           <Route path="/admin/order-list/:id" element={<AdminShell><AdminOrderDetailPage /></AdminShell>} />
           <Route path="/admin/inventory" element={<AdminShell><AdminInventoryPage /></AdminShell>} />

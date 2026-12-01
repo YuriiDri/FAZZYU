@@ -1,13 +1,25 @@
 import { useState } from "react";
 import { useLocation, useNavigate, Link } from "react-router";
 import { motion, AnimatePresence } from "motion/react";
-import { Menu, X, LayoutDashboard, ClipboardList, Package, List, Images, LogOut, Layers } from "lucide-react";
+import {
+  Menu,
+  X,
+  LayoutDashboard,
+  MessageSquare,
+  ClipboardList,
+  Package,
+  List,
+  Images,
+  LogOut,
+  Layers,
+} from "lucide-react";
 
 import imgLogo from "@/imports/DashboardPage/b34d701fd1ceed4106f0f96c9254084af23d9951.png";
 
 const NAV_ITEMS = [
   { label: "Dashboard", path: "/admin", icon: LayoutDashboard },
-  { label: "Add/Edit Order", path: "/admin/orders", icon: ClipboardList },
+  { label: "Inquiries", path: "/admin/inquiries", icon: MessageSquare },
+  { label: "Add/Edit Products", path: "/admin/orders", icon: ClipboardList },
   { label: "Inventory", path: "/admin/inventory", icon: Package },
   { label: "Order List", path: "/admin/order-list", icon: List },
   { label: "Gallery", path: "/admin/gallery", icon: Images },
@@ -20,6 +32,12 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
 
   function isActive(path: string) {
     if (path === "/admin") return location.pathname === "/admin";
+    if (path === "/admin/orders") {
+      return (
+        location.pathname.startsWith("/admin/orders") ||
+        location.pathname.startsWith("/admin/add-edit")
+      );
+    }
     return location.pathname.startsWith(path);
   }
 

@@ -9,6 +9,15 @@ const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
 const supabaseKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
 export const supabase = createClient(supabaseUrl, supabaseKey);
 
+export type OrderLifecycleStatus =
+  | "Pending"
+  | "Processing"
+  | "Out for Delivery"
+  | "Delivered"
+  | "Cancelled";
+
+export type CatalogStatus = "Available" | "Preorder" | "Out of Stock";
+
 export type Product = {
   id: number;
   name: string;
@@ -21,15 +30,53 @@ export type Product = {
   size: string;
 };
 
+export type DeliveryZone = {
+  id: number;
+  zoneName: string;
+  city: string;
+  isFreeDelivery: boolean;
+};
+
+export type OrderMaterialItem = {
+  materialId: number;
+  name: string;
+  quantity: number;
+  unit: string;
+  unitPrice: number;
+};
+
+export type OrderProductItem = {
+  productId: number;
+  name: string;
+  quantity: number;
+  unitPrice: number;
+};
+
 export type Order = {
   id: string;
   title: string;
   price: number;
   category: string;
-  status: "Available" | "Preorder" | "Out of Stock" | "Paid" | "Pending";
+  status: OrderLifecycleStatus | CatalogStatus | "Paid";
+  paymentStatus?: "Unpaid" | "Paid";
   description: string;
   definition: string;
   customer: string;
+  customerId?: number | null;
+  customerPhone?: string;
+  customerEmail?: string;
+  zoneId?: number | null;
+  zoneName?: string;
+  isFreeDelivery?: boolean;
+  street?: string;
+  size?: string;
+  color?: string;
+  addon?: string;
+  inquiryId?: number | null;
+  submissionMethod?: "Form" | "AI Chat";
+  aiPrompt?: string;
+  materialsUsed?: OrderMaterialItem[];
+  orderItems?: OrderProductItem[];
   payment: "GCASH" | "CASH";
   paymentDate: string;
   notes?: string;
@@ -99,10 +146,13 @@ interface AppDataContextValue {
   getPrimaryImageIndex: (productId: number) => number;
   setPrimaryImage: (productId: number, imgIndex: number) => void;
 
+  deliveryZones: DeliveryZone[];
+
   orders: Order[];
   addOrder: (o: Order) => Promise<void>;
   submitNormalizedCustomOrder: (payload: CustomOrderSubmission) => Promise<void>;
   updateOrder: (id: string, patch: Partial<Order>) => Promise<void>;
+  cancelOrder: (id: string) => Promise<void>;
   deleteOrder: (id: string) => Promise<void>;
 
   inventory: InventoryItem[];
@@ -153,61 +203,20 @@ const SEED_PRODUCTS: Product[] = [
     bouquetType: "Small Bouquet",
     size: "Approx. 28cm H",
   },
-  {
-    id: 3,
-    name: "Sunset Rose Arrangement",
-    price: 150,
-    category: "Bouquets",
-    status: "Available",
-    image: imgExampleImage,
-    description:
-      "A vibrant bouquet of sunset-colored roses in orange, coral, and yellow hues, handcrafted with premium fuzzy wire and wrapped in kraft paper.",
-    bouquetType: "Medium Bouquet",
-    size: "Approx. 32cm H",
-  },
-  {
-    id: 4,
-    name: "Lavender Dream Bouquet",
-    price: 130,
-    category: "Bouquets",
-    status: "Available",
-    image: imgExampleImage,
-    description:
-      "Soft lavender-toned flowers artfully bundled in a romantic arrangement. Wrapped in white crinkle paper with a satin ribbon.",
-    bouquetType: "Small Bouquet",
-    size: "Approx. 25cm H",
-  },
-  {
-    id: 5,
-    name: "Pastel Garden Mix",
-    price: 200,
-    category: "Bouquets",
-    status: "Available",
-    image: imgExampleImage,
-    description:
-      "A luxurious mix of pastel-toned handmade flowers — blush, mint, and ivory — creating a garden-fresh aesthetic in a large round arrangement.",
-    bouquetType: "Large Bouquet",
-    size: "Approx. 45cm H",
-  },
-  {
-    id: 6,
-    name: "Cherry Blossom Bundle",
-    price: 110,
-    category: "Themed",
-    status: "Available",
-    image: imgExampleImage,
-    description:
-      "Inspired by Japanese spring, this themed arrangement features delicate cherry blossom-styled fuzzy wire blooms in light pink.",
-    bouquetType: "Themed Arrangement",
-    size: "Approx. 30cm H",
-  },
+];
+
+const SEED_DELIVERY_ZONES: DeliveryZone[] = [
+  { id: 1, zoneName: "Pulanglupa Uno", city: "", isFreeDelivery: true },
+  { id: 2, zoneName: "Naga Road Area", city: "", isFreeDelivery: true },
+  { id: 3, zoneName: "BF Homes", city: "", isFreeDelivery: false },
+  { id: 4, zoneName: "Sucat", city: "", isFreeDelivery: false },
+  { id: 5, zoneName: "Makati CBD", city: "", isFreeDelivery: false },
 ];
 
 const SEED_GALLERY: GalleryImage[] = [
   { id: "1", src: imgGallerySample, productId: 1 },
   { id: "2", src: imgItemMain, productId: 1 },
   { id: "3", src: imgExampleImage, productId: 2 },
-  { id: "4", src: imgExampleImage, productId: 3 },
 ];
 
 const SEED_MATERIALS: CustomizedMaterial[] = [
@@ -216,6 +225,8 @@ const SEED_MATERIALS: CustomizedMaterial[] = [
   { id: "3", name: "Classic Cellophane", category: "wrapper", price: 30 },
   { id: "4", name: "Korean Paper", category: "wrapper", price: 45 },
 ];
+
+const ACTIVE_STOCK_STATUSES = new Set(["Processing", "Out for Delivery", "Delivered"]);
 
 const AppDataContext = createContext<AppDataContextValue | null>(null);
 
@@ -237,18 +248,56 @@ function saveToStorage(data: object) {
   }
 }
 
-// Helper: Map UI status <-> Phase 3 DB status
-function mapDbStatusToUi(dbStatus: string): Order["status"] {
+function parseOrderNotesMeta(rawNotes?: string | null): {
+  cleanNotes: string;
+  paymentStatus: "Unpaid" | "Paid";
+  stockDeducted: boolean;
+} {
+  const source = rawNotes || "";
+  const isPaid = /\[PAYMENT:\s*PAID\]/i.test(source);
+  const stockDeducted = /\[STOCK_DEDUCTED\]/i.test(source);
+  const cleanNotes = source
+    .replace(/\[PAYMENT:\s*(PAID|UNPAID)\]\s*/gi, "")
+    .replace(/\[STOCK_DEDUCTED\]\s*/gi, "")
+    .trim();
+
+  return {
+    cleanNotes,
+    paymentStatus: isPaid ? "Paid" : "Unpaid",
+    stockDeducted,
+  };
+}
+
+function buildOrderNotesWithMeta(
+  cleanNotes: string,
+  paymentStatus: "Unpaid" | "Paid",
+  stockDeducted: boolean
+): string | null {
+  const tags: string[] = [];
+  if (paymentStatus === "Paid") tags.push("[PAYMENT: PAID]");
+  if (stockDeducted) tags.push("[STOCK_DEDUCTED]");
+  const body = cleanNotes.trim();
+  const combined = [...tags, body].filter(Boolean).join("\n").trim();
+  return combined || null;
+}
+
+function mapDbStatusToUi(dbStatus: string, isCustomerOrder: boolean): Order["status"] {
+  if (!isCustomerOrder) {
+    if (dbStatus === "Preorder") return "Preorder";
+    if (dbStatus === "Cancelled" || dbStatus === "Out of Stock") return "Out of Stock";
+    return "Available";
+  }
+
   switch (dbStatus) {
-    case "Delivered":
-      return "Paid";
-    case "Cancelled":
-      return "Out of Stock";
-    case "Preorder":
-      return "Preorder";
     case "Processing":
+      return "Processing";
     case "Out for Delivery":
-      return "Available";
+      return "Out for Delivery";
+    case "Delivered":
+    case "Paid":
+      return "Delivered";
+    case "Cancelled":
+      return "Cancelled";
     default:
       return "Pending";
   }
@@ -257,18 +306,18 @@ function mapDbStatusToUi(dbStatus: string): Order["status"] {
 function mapUiStatusToDb(uiStatus?: string): string {
   switch (uiStatus) {
     case "Paid":
+    case "Delivered":
       return "Delivered";
     case "Out of Stock":
+    case "Cancelled":
       return "Cancelled";
     case "Preorder":
       return "Preorder";
     case "Available":
-      return "Processing";
     case "Processing":
+      return "Processing";
     case "Out for Delivery":
-    case "Delivered":
-    case "Cancelled":
-      return uiStatus;
+      return "Out for Delivery";
     default:
       return "Pending";
   }
@@ -282,8 +331,17 @@ function normalizeOrderId(rawId: string): string {
   return `#YC-CUST-${suffix}`.slice(0, 30);
 }
 
-function detectDeliveryZoneId(address: string): number | null {
+function extractCatalogProductId(orderId: string): number | null {
+  const match = orderId.trim().match(/^#YC-(\d+)$/i);
+  if (!match) return null;
+  const num = Number(match[1]);
+  return Number.isFinite(num) ? num : null;
+}
+
+function detectDeliveryZoneId(address: string, zones: DeliveryZone[]): number | null {
   const lower = address.toLowerCase();
+  const matched = zones.find((z) => lower.includes(z.zoneName.toLowerCase()));
+  if (matched) return matched.id;
   if (lower.includes("pulanglupa")) return 1;
   if (lower.includes("naga")) return 2;
   if (lower.includes("bf")) return 3;
@@ -296,6 +354,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
   const stored = loadFromStorage();
 
   const [products, setProducts] = useState<Product[]>(SEED_PRODUCTS);
+  const [deliveryZones, setDeliveryZones] = useState<DeliveryZone[]>(SEED_DELIVERY_ZONES);
   const [imageOrders, setImageOrders] = useState<ImageOrders>(stored?.imageOrders ?? {});
   const [orders, setOrders] = useState<Order[]>([]);
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
@@ -305,6 +364,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
   async function fetchAllNormalizedData() {
     const [
       { data: prodData, error: prodErr },
+      { data: zoneData, error: zoneErr },
       { data: orderData, error: orderErr },
       { data: matData, error: matErr },
       { data: galData, error: galErr },
@@ -316,28 +376,48 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         )
         .order("product_id", { ascending: true }),
       supabase
+        .from("delivery_zone")
+        .select("zone_id, zone_name, is_free_delivery")
+        .order("zone_id", { ascending: true }),
+      supabase
         .from("orders")
         .select(`
           order_id,
+          customer_id,
+          inquiry_id,
+          zone_id,
           payment_method,
           order_date,
           status,
           street,
+          barangay,
           size,
           color,
           addon,
           notes,
-          customer(first_name, last_name, email, phone),
+          customer(customer_id, first_name, last_name, email, phone),
+          delivery_zone(zone_id, zone_name, is_free_delivery),
           customization_inquiry(
             inquiry_id,
+            submission_method,
             arrangement,
             additional_instructions,
             estimated_price,
             final_price,
+            status,
             reference_image(image_url),
-            ai_design(generated_image_url)
+            ai_design(prompt_text, generated_image_url),
+            inquiry_material(
+              quantity,
+              material(material_id, item_name, unit, unit_price)
+            )
           ),
-          order_item(quantity, unit_price, product(product_name, category(category_name)))
+          order_item(
+            product_id,
+            quantity,
+            unit_price,
+            product(product_name, category(category_name))
+          )
         `)
         .order("order_date", { ascending: false }),
       supabase
@@ -352,7 +432,12 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         .order("display_order", { ascending: true }),
     ]);
 
-    // 1. Products
+    if (zoneErr) console.error("delivery_zone query error:", zoneErr);
+    if (orderErr) console.error("orders query error:", orderErr);
+    if (prodErr) console.error("product query error:", prodErr);
+
+    // 1. Products (feeds storefront `products` AND Admin Product Catalog)
+    let catalogAsOrders: Order[] = [];
     if (!prodErr && prodData && prodData.length > 0) {
       setProducts(
         prodData.map((p: any) => {
@@ -371,29 +456,97 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
           };
         })
       );
+
+      catalogAsOrders = prodData.map((p: any) => {
+        const catName = p.category?.category_name || "Bouquets";
+        const qty = Number(p.stock_quantity ?? 0);
+        const catalogStatus: CatalogStatus =
+          p.is_visible === false
+            ? "Out of Stock"
+            : qty > 0
+            ? "Available"
+            : "Preorder";
+
+        return {
+          id: `#YC-${p.product_id}`,
+          title: p.product_name,
+          price: Number(p.price ?? 0),
+          category: catName,
+          status: catalogStatus,
+          description: p.description || "",
+          definition: `Stock: ${qty} pcs`,
+          customer: "",
+          payment: "GCASH",
+          paymentDate: new Date().toISOString().split("T")[0],
+          notes: "",
+          images: p.image_url ? [p.image_url] : [],
+        };
+      });
     } else {
       setProducts(SEED_PRODUCTS);
     }
 
-    // 2. Orders
+    // 2. Delivery Zones
+    const activeZones: DeliveryZone[] =
+      !zoneErr && zoneData && zoneData.length > 0
+        ? zoneData.map((z: any) => ({
+            id: z.zone_id,
+            zoneName: z.zone_name,
+            city: "",
+            isFreeDelivery: Boolean(z.is_free_delivery),
+          }))
+        : SEED_DELIVERY_ZONES;
+    setDeliveryZones(activeZones);
+
+    // 3. Orders (customer orders from `orders` table + catalog products from `product` table)
+    let customerOrders: Order[] = [];
     if (!orderErr && orderData) {
-      const formattedOrders: Order[] = orderData.map((row: any) => {
+      customerOrders = orderData.map((row: any) => {
         const cust = row.customer;
+        const zone = row.delivery_zone;
         const inq = row.customization_inquiry;
         const items = row.order_item || [];
+        const inqMats = inq?.inquiry_material || [];
 
-        const itemTotal = items.reduce(
-          (sum: number, it: any) => sum + Number(it.quantity || 0) * Number(it.unit_price || 0),
+        const mappedOrderItems: OrderProductItem[] = items.map((it: any) => ({
+          productId: it.product_id,
+          name: it.product?.product_name || `Product #${it.product_id}`,
+          quantity: Number(it.quantity || 1),
+          unitPrice: Number(it.unit_price || 0),
+        }));
+
+        const mappedMaterials: OrderMaterialItem[] = inqMats
+          .filter((im: any) => im.material)
+          .map((im: any) => ({
+            materialId: im.material.material_id,
+            name: im.material.item_name,
+            quantity: Number(im.quantity || 1),
+            unit: im.material.unit || "pcs",
+            unitPrice: Number(im.material.unit_price || 0),
+          }));
+
+        const itemTotal = mappedOrderItems.reduce(
+          (sum, it) => sum + it.quantity * it.unitPrice,
           0
         );
         const computedPrice =
-          itemTotal > 0
+          inq?.final_price !== null &&
+          inq?.final_price !== undefined &&
+          Number(inq.final_price) > 0
+            ? Number(inq.final_price)
+            : itemTotal > 0
             ? itemTotal
             : Number(inq?.final_price ?? inq?.estimated_price ?? 0);
 
-        const refImgs = (inq?.reference_image || []).map((r: any) => r.image_url).filter(Boolean);
-        const aiImgs = (inq?.ai_design || []).map((a: any) => a.generated_image_url).filter(Boolean);
+        const refImgs = (inq?.reference_image || [])
+          .map((r: any) => r.image_url)
+          .filter(Boolean);
+        const aiDesigns = inq?.ai_design || [];
+        const aiImgs = aiDesigns
+          .map((a: any) => a.generated_image_url)
+          .filter(Boolean);
         const allImages = Array.from(new Set([...refImgs, ...aiImgs]));
+        const firstAiPrompt = aiDesigns.find((a: any) => a.prompt_text)?.prompt_text;
 
         const firstProductCat = items[0]?.product?.category?.category_name;
         const inferredCat =
@@ -410,32 +563,66 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
           ? `${cust.first_name || ""} ${cust.last_name || ""}`.trim()
           : "";
 
+        const isCustomerOrder =
+          Boolean(row.order_id?.toUpperCase().startsWith("#YC-CUST-")) ||
+          Boolean(customerFullName);
+
+        const { cleanNotes, paymentStatus } = parseOrderNotesMeta(row.notes);
+        const resolvedPaymentStatus: "Unpaid" | "Paid" =
+          row.status === "Delivered" || row.status === "Paid"
+            ? "Paid"
+            : paymentStatus;
+
+        const fullStreet = [row.street, row.barangay].filter(Boolean).join(", ");
+
         const defParts = [
           row.size ? `Size: ${row.size}` : null,
           row.color ? `Color: ${row.color}` : null,
           row.addon ? `Add-on: ${row.addon}` : null,
-          row.street ? `Address: ${row.street}` : null,
+          zone?.zone_name ? `Zone: ${zone.zone_name}` : null,
+          fullStreet ? `Address: ${fullStreet}` : null,
         ].filter(Boolean);
 
         return {
           id: row.order_id,
-          title: inq?.arrangement || items[0]?.product?.product_name || "Custom Creation",
+          title:
+            inq?.arrangement ||
+            items[0]?.product?.product_name ||
+            "Custom Creation",
           price: computedPrice,
           category: inferredCat,
-          status: mapDbStatusToUi(row.status),
+          status: mapDbStatusToUi(row.status, isCustomerOrder),
+          paymentStatus: resolvedPaymentStatus,
           description: inq?.additional_instructions || "Custom client request.",
           definition: defParts.join(" | ") || "Standard specification",
           customer: customerFullName,
+          customerId: row.customer_id ?? cust?.customer_id ?? null,
+          customerPhone: cust?.phone || "",
+          customerEmail: cust?.email || "",
+          zoneId: row.zone_id ?? zone?.zone_id ?? null,
+          zoneName: zone?.zone_name || "",
+          isFreeDelivery: Boolean(zone?.is_free_delivery),
+          street: fullStreet,
+          size: row.size || "",
+          color: row.color || "",
+          addon: row.addon || "",
+          inquiryId: row.inquiry_id ?? inq?.inquiry_id ?? null,
+          submissionMethod:
+            inq?.submission_method === "AI Chat" ? "AI Chat" : "Form",
+          aiPrompt: firstAiPrompt || "",
+          materialsUsed: mappedMaterials,
+          orderItems: mappedOrderItems,
           payment: row.payment_method === "COD" ? "CASH" : "GCASH",
           paymentDate: row.order_date || new Date().toISOString().split("T")[0],
-          notes: row.notes || "",
+          notes: cleanNotes,
           images: allImages,
         };
       });
-      setOrders(formattedOrders);
     }
 
-    // 3. Materials -> feeds BOTH `inventory` & `customizedMaterials`
+    setOrders([...customerOrders, ...catalogAsOrders]);
+
+    // 4. Materials -> feeds BOTH `inventory` & `customizedMaterials`
     if (!matErr && matData && matData.length > 0) {
       const formattedInv: InventoryItem[] = matData.map((m: any) => {
         const stockNum = Number(m.stock ?? 0);
@@ -460,7 +647,9 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         .map((m: any) => {
           const tName = (m.material_type?.type_name || "").toLowerCase();
           const matCategory: "flower" | "wrapper" =
-            tName.includes("wrap") || tName.includes("paper") || tName.includes("fabric")
+            tName.includes("wrap") ||
+            tName.includes("paper") ||
+            tName.includes("fabric")
               ? "wrapper"
               : "flower";
           return {
@@ -471,12 +660,14 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
             image: m.image_url || undefined,
           };
         });
-      setCustomizedMaterials(customMats.length > 0 ? customMats : SEED_MATERIALS);
+      setCustomizedMaterials(
+        customMats.length > 0 ? customMats : SEED_MATERIALS
+      );
     } else {
       setCustomizedMaterials(SEED_MATERIALS);
     }
 
-    // 4. Gallery
+    // 5. Gallery
     if (!galErr && galData && galData.length > 0) {
       setGalleryImages(
         galData.map((g: any) => ({
@@ -499,6 +690,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       .on("postgres_changes", { event: "*", schema: "public", table: "customization_inquiry" }, () => fetchAllNormalizedData())
       .on("postgres_changes", { event: "*", schema: "public", table: "product" }, () => fetchAllNormalizedData())
       .on("postgres_changes", { event: "*", schema: "public", table: "material" }, () => fetchAllNormalizedData())
+      .on("postgres_changes", { event: "*", schema: "public", table: "delivery_zone" }, () => fetchAllNormalizedData())
       .on("postgres_changes", { event: "*", schema: "public", table: "gallery_image" }, () => fetchAllNormalizedData())
       .subscribe();
 
@@ -524,16 +716,45 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     });
   }
 
-  async function findOrCreateCustomer(fullName: string, contact?: string): Promise<number> {
+  async function resolveCategoryId(categoryName: string): Promise<number> {
+    const clean = (categoryName || "Bouquets").trim().slice(0, 60);
+    const { data: existing } = await supabase
+      .from("category")
+      .select("category_id")
+      .ilike("category_name", clean)
+      .limit(1)
+      .maybeSingle();
+
+    if (existing) return existing.category_id;
+
+    const { data: created, error } = await supabase
+      .from("category")
+      .insert({ category_name: clean })
+      .select("category_id")
+      .single();
+
+    if (error) return 1;
+    return created.category_id;
+  }
+
+  async function findOrCreateCustomer(
+    fullName: string,
+    contact?: string,
+    explicitPhone?: string,
+    explicitEmail?: string
+  ): Promise<number> {
     const parts = fullName.trim().split(/\s+/);
     const firstName = (parts[0] || "Guest").slice(0, 50);
     const lastName = (parts.slice(1).join(" ") || "Customer").slice(0, 50);
     const isEmail = contact?.includes("@");
-    const cleanEmail = isEmail ? contact!.trim().slice(0, 150) : null;
-    const cleanPhone =
-      !isEmail && contact
-        ? contact.replace(/[^0-9+-]/g, "").slice(0, 20) || null
-        : null;
+    const rawEmail = explicitEmail ?? (isEmail ? contact : "");
+    const rawPhone = explicitPhone ?? (!isEmail ? contact : "");
+
+    const cleanEmail = rawEmail?.trim() ? rawEmail.trim().slice(0, 150) : null;
+    const digitsPhone = rawPhone
+      ? rawPhone.replace(/[^0-9+-]/g, "").slice(0, 20)
+      : "";
+    const cleanPhone = digitsPhone.length >= 7 ? digitsPhone : null;
 
     if (cleanEmail) {
       const { data: byEmail } = await supabase
@@ -552,7 +773,18 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       .limit(1)
       .maybeSingle();
 
-    if (existing) return existing.customer_id;
+    if (existing) {
+      if (cleanPhone || cleanEmail) {
+        await supabase
+          .from("customer")
+          .update({
+            ...(cleanPhone ? { phone: cleanPhone } : {}),
+            ...(cleanEmail ? { email: cleanEmail } : {}),
+          })
+          .eq("customer_id", existing.customer_id);
+      }
+      return existing.customer_id;
+    }
 
     const { data: inserted, error } = await supabase
       .from("customer")
@@ -560,7 +792,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         first_name: firstName,
         last_name: lastName,
         email: cleanEmail,
-        phone: cleanPhone && cleanPhone.length >= 7 ? cleanPhone : null,
+        phone: cleanPhone,
       })
       .select("customer_id")
       .single();
@@ -569,12 +801,93 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     return inserted.customer_id;
   }
 
-  // Full 3NF Custom Order Submission (`customer` -> `customization_inquiry` -> `inquiry_material` -> `reference_image` -> `ai_design` -> `orders`)
+  async function adjustInventoryForOrder(
+    order: Order,
+    direction: "deduct" | "restore"
+  ): Promise<void> {
+    const materials = order.materialsUsed || [];
+    const items = order.orderItems || [];
+    if (materials.length === 0 && items.length === 0) return;
+
+    if (direction === "deduct") {
+      for (const mat of materials) {
+        const { data: matRow, error } = await supabase
+          .from("material")
+          .select("item_name, stock")
+          .eq("material_id", mat.materialId)
+          .single();
+        if (error) throw error;
+        if ((matRow.stock ?? 0) < mat.quantity) {
+          throw new Error(
+            `Insufficient material stock for "${matRow.item_name}" (Available: ${matRow.stock}, Needed: ${mat.quantity}).`
+          );
+        }
+      }
+
+      for (const item of items) {
+        const { data: prodRow, error } = await supabase
+          .from("product")
+          .select("product_name, stock_quantity")
+          .eq("product_id", item.productId)
+          .single();
+        if (error) throw error;
+        if ((prodRow.stock_quantity ?? 0) < item.quantity) {
+          throw new Error(
+            `Insufficient product stock for "${prodRow.product_name}" (Available: ${prodRow.stock_quantity}, Needed: ${item.quantity}).`
+          );
+        }
+      }
+    }
+
+    const factor = direction === "deduct" ? -1 : 1;
+
+    for (const mat of materials) {
+      const { data: matRow } = await supabase
+        .from("material")
+        .select("stock")
+        .eq("material_id", mat.materialId)
+        .single();
+      if (matRow) {
+        const nextStock = Math.max(
+          0,
+          Number(matRow.stock || 0) + factor * mat.quantity
+        );
+        const { error } = await supabase
+          .from("material")
+          .update({ stock: nextStock, is_available: nextStock > 0 })
+          .eq("material_id", mat.materialId);
+        if (error) throw error;
+      }
+    }
+
+    for (const item of items) {
+      const { data: prodRow } = await supabase
+        .from("product")
+        .select("stock_quantity")
+        .eq("product_id", item.productId)
+        .single();
+      if (prodRow) {
+        const nextQty = Math.max(
+          0,
+          Number(prodRow.stock_quantity || 0) + factor * item.quantity
+        );
+        const { error } = await supabase
+          .from("product")
+          .update({ stock_quantity: nextQty })
+          .eq("product_id", item.productId);
+        if (error) throw error;
+      }
+    }
+  }
+
+  // Full 3NF Custom Order Submission
   async function submitNormalizedCustomOrder(payload: CustomOrderSubmission) {
     const validOrderId = normalizeOrderId(payload.orderId);
-    const customerId = await findOrCreateCustomer(payload.customerName, payload.customerContact);
+    const customerId = await findOrCreateCustomer(
+      payload.customerName,
+      payload.customerContact
+    );
 
-    // 1. Insert Customization Inquiry
     const { data: inquiryRow, error: inqErr } = await supabase
       .from("customization_inquiry")
       .insert({
@@ -592,13 +905,15 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     if (inqErr) throw inqErr;
     const inquiryId = inquiryRow.inquiry_id;
 
-    // 2. Insert Selected Materials (`inquiry_material`)
     const validMaterials = payload.selectedMaterials
       .map((m) => ({
         materialId: Number(m.materialId),
         quantity: m.quantity,
       }))
-      .filter((m) => Number.isFinite(m.materialId) && m.materialId > 0 && m.quantity > 0);
+      .filter(
+        (m) =>
+          Number.isFinite(m.materialId) && m.materialId > 0 && m.quantity > 0
+      );
 
     if (validMaterials.length > 0) {
       await supabase.from("inquiry_material").insert(
@@ -610,7 +925,6 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       );
     }
 
-    // 3. Insert Reference Images (`reference_image`)
     if (payload.images.length > 0) {
       await supabase.from("reference_image").insert(
         payload.images.map((url) => ({
@@ -620,7 +934,6 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       );
     }
 
-    // 4. Insert AI Designs (`ai_design`)
     if (payload.aiConcepts && payload.aiConcepts.length > 0) {
       await supabase.from("ai_design").insert(
         payload.aiConcepts.map((c) => ({
@@ -632,8 +945,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       );
     }
 
-    // 5. Insert Order (`orders`)
-    const zoneId = detectDeliveryZoneId(payload.customerAddress);
+    const zoneId = detectDeliveryZoneId(payload.customerAddress, deliveryZones);
     const { error: orderErr } = await supabase.from("orders").insert({
       order_id: validOrderId,
       customer_id: customerId,
@@ -641,31 +953,72 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       zone_id: zoneId,
       payment_method: "GCash",
       status: "Pending",
-      street: payload.customerAddress ? payload.customerAddress.slice(0, 100) : null,
+      street: payload.customerAddress
+        ? payload.customerAddress.slice(0, 100)
+        : null,
       size: payload.size || null,
       addon: payload.themeInput ? payload.themeInput.slice(0, 60) : null,
-      notes: `Contact: ${payload.customerContact}\n${payload.notes}`.trim(),
+      notes: payload.notes ? payload.notes.trim() : null,
     });
 
     if (orderErr) throw orderErr;
     await fetchAllNormalizedData();
   }
 
-  // Admin / Standard Order Insert (`customer` -> `customization_inquiry` -> `reference_image` -> `orders`)
+  // Insert either a Catalog Product (`product` table) or a Customer Order (`orders` table)
   async function addOrder(o: Order) {
+    const isCatalogProduct =
+      !o.customer?.trim() && !o.id.trim().toUpperCase().startsWith("#YC-CUST-");
+
+    if (isCatalogProduct) {
+      const categoryId = await resolveCategoryId(o.category);
+      const isPreorder = o.status === "Preorder";
+      const isHidden = o.status === "Out of Stock";
+
+      const { error: prodInsertErr } = await supabase.from("product").insert({
+        product_name: (o.title || "New Product").slice(0, 120),
+        category_id: categoryId,
+        description: o.description || o.definition || null,
+        price: Math.max(0, Number(o.price || 0)),
+        stock_quantity: isPreorder || isHidden ? 0 : 10,
+        image_url: o.images?.[0] || null,
+        is_visible: !isHidden,
+      });
+
+      if (prodInsertErr) throw prodInsertErr;
+      await fetchAllNormalizedData();
+      return;
+    }
+
     const validOrderId = normalizeOrderId(o.id);
-    const customerId = await findOrCreateCustomer(o.customer);
+    const customerId = await findOrCreateCustomer(
+      o.customer,
+      undefined,
+      o.customerPhone,
+      o.customerEmail
+    );
+
+    const dbStatus = mapUiStatusToDb(o.status);
+    const isPaid =
+      o.paymentStatus === "Paid" ||
+      o.status === "Paid" ||
+      dbStatus === "Delivered";
 
     const { data: inquiryRow, error: inqErr } = await supabase
       .from("customization_inquiry")
       .insert({
         customer_id: customerId,
-        submission_method: "Form",
+        submission_method: o.submissionMethod || "Form",
         arrangement: (o.title || "Custom Order").slice(0, 100),
         additional_instructions: o.description || o.definition || null,
         estimated_price: Number(o.price || 0),
         final_price: Number(o.price || 0),
-        status: o.status === "Paid" ? "Completed" : "Pending",
+        status:
+          dbStatus === "Delivered"
+            ? "Completed"
+            : dbStatus === "Cancelled"
+            ? "Cancelled"
+            : "Pending",
       })
       .select("inquiry_id")
       .single();
@@ -681,13 +1034,25 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       );
     }
 
+    const encodedNotes = buildOrderNotesWithMeta(
+      o.notes || "",
+      isPaid ? "Paid" : "Unpaid",
+      false
+    );
+
     const { error: orderErr } = await supabase.from("orders").insert({
       order_id: validOrderId,
       customer_id: customerId,
       inquiry_id: inquiryRow.inquiry_id,
+      zone_id: o.zoneId ?? null,
       payment_method: o.payment === "CASH" ? "COD" : "GCash",
-      status: mapUiStatusToDb(o.status),
-      notes: o.notes || null,
+      order_date: o.paymentDate || new Date().toISOString().split("T")[0],
+      status: dbStatus,
+      street: o.street ? o.street.slice(0, 100) : null,
+      size: o.size || null,
+      color: o.color || null,
+      addon: o.addon || null,
+      notes: encodedNotes,
     });
 
     if (orderErr) throw orderErr;
@@ -695,46 +1060,245 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
   }
 
   async function updateOrder(id: string, patch: Partial<Order>) {
-    const currentOrder = orders.find((o) => o.id === id);
-    const orderPatch: Record<string, any> = {};
+    // 1. Check if this is a Catalog Product (`#YC-<product_id>`)
+    const catalogProductId = extractCatalogProductId(id);
+    if (catalogProductId !== null) {
+      const prodPatch: Record<string, any> = {};
+      if (patch.title !== undefined) {
+        prodPatch.product_name = patch.title.slice(0, 120);
+      }
+      if (patch.price !== undefined) {
+        prodPatch.price = Math.max(0, Number(patch.price));
+      }
+      if (patch.category !== undefined) {
+        prodPatch.category_id = await resolveCategoryId(patch.category);
+      }
+      if (patch.description !== undefined) {
+        prodPatch.description = patch.description;
+      }
+      if (patch.images !== undefined) {
+        prodPatch.image_url = patch.images[0] || null;
+      }
+      if (patch.status !== undefined) {
+        if (patch.status === "Preorder") {
+          prodPatch.stock_quantity = 0;
+          prodPatch.is_visible = true;
+        } else if (patch.status === "Out of Stock") {
+          prodPatch.stock_quantity = 0;
+          prodPatch.is_visible = false;
+        } else {
+          prodPatch.stock_quantity = 10;
+          prodPatch.is_visible = true;
+        }
+      }
 
-    if (patch.status !== undefined) orderPatch.status = mapUiStatusToDb(patch.status);
-    if (patch.payment !== undefined) orderPatch.payment_method = patch.payment === "CASH" ? "COD" : "GCash";
-    if (patch.notes !== undefined) orderPatch.notes = patch.notes;
-    if (patch.id !== undefined && patch.id.trim() && patch.id.trim() !== id) {
-      orderPatch.order_id = patch.id.trim().slice(0, 30);
+      const { error: prodUpdateErr } = await supabase
+        .from("product")
+        .update(prodPatch)
+        .eq("product_id", catalogProductId);
+
+      if (prodUpdateErr) throw prodUpdateErr;
+      await fetchAllNormalizedData();
+      return;
     }
+
+    // 2. Otherwise update a Customer Order (`orders` table)
+    const currentOrder = orders.find((o) => o.id === id);
+
+    const { data: existingRow, error: fetchErr } = await supabase
+      .from("orders")
+      .select("order_id, customer_id, inquiry_id, status, notes")
+      .eq("order_id", id)
+      .maybeSingle();
+
+    if (fetchErr) throw fetchErr;
+
+    const existingMeta = parseOrderNotesMeta(existingRow?.notes);
+    const nextDbStatus =
+      patch.status !== undefined
+        ? mapUiStatusToDb(patch.status)
+        : existingRow?.status || "Pending";
+
+    const nextPaymentStatus: "Unpaid" | "Paid" =
+      patch.paymentStatus !== undefined
+        ? patch.paymentStatus
+        : patch.status === "Paid" || nextDbStatus === "Delivered"
+        ? "Paid"
+        : existingMeta.paymentStatus;
+
+    let nextStockDeducted = existingMeta.stockDeducted;
+
+    if (currentOrder && patch.status !== undefined) {
+      const enteringActive =
+        ACTIVE_STOCK_STATUSES.has(nextDbStatus) && !existingMeta.stockDeducted;
+      const enteringCancelled =
+        nextDbStatus === "Cancelled" && existingMeta.stockDeducted;
+
+      if (enteringActive) {
+        const { error: rpcError } = await supabase.rpc(
+          "update_order_status_with_stock",
+          {
+            p_order_id: id,
+            p_new_status: nextDbStatus,
+          }
+        );
+
+        if (rpcError) {
+          if (rpcError.code === "42883" || rpcError.code === "PGRST202") {
+            await adjustInventoryForOrder(currentOrder, "deduct");
+          } else {
+            throw rpcError;
+          }
+        }
+        nextStockDeducted = true;
+      } else if (enteringCancelled) {
+        const { error: rpcError } = await supabase.rpc(
+          "update_order_status_with_stock",
+          {
+            p_order_id: id,
+            p_new_status: "Cancelled",
+          }
+        );
+
+        if (rpcError) {
+          if (rpcError.code === "42883" || rpcError.code === "PGRST202") {
+            await adjustInventoryForOrder(currentOrder, "restore");
+          } else {
+            throw rpcError;
+          }
+        }
+        nextStockDeducted = false;
+      }
+    }
+
+    let resolvedCustomerId =
+      existingRow?.customer_id ?? currentOrder?.customerId ?? null;
     if (
       patch.customer !== undefined &&
       patch.customer.trim() &&
       patch.customer.trim() !== (currentOrder?.customer ?? "").trim()
     ) {
-      orderPatch.customer_id = await findOrCreateCustomer(patch.customer.trim());
+      resolvedCustomerId = await findOrCreateCustomer(
+        patch.customer.trim(),
+        undefined,
+        patch.customerPhone,
+        patch.customerEmail
+      );
+    } else if (
+      resolvedCustomerId &&
+      (patch.customerPhone !== undefined || patch.customerEmail !== undefined)
+    ) {
+      const custPatch: Record<string, any> = {};
+      if (patch.customerPhone !== undefined) {
+        const digits = patch.customerPhone
+          .replace(/[^0-9+-]/g, "")
+          .slice(0, 20);
+        custPatch.phone = digits.length >= 7 ? digits : null;
+      }
+      if (patch.customerEmail !== undefined) {
+        custPatch.email = patch.customerEmail.trim()
+          ? patch.customerEmail.trim().slice(0, 150)
+          : null;
+      }
+      if (Object.keys(custPatch).length > 0) {
+        await supabase
+          .from("customer")
+          .update(custPatch)
+          .eq("customer_id", resolvedCustomerId);
+      }
     }
 
-    const { data: updatedOrder, error } = await supabase
+    const baseCleanNotes =
+      patch.notes !== undefined ? patch.notes : existingMeta.cleanNotes;
+    const encodedNotes = buildOrderNotesWithMeta(
+      baseCleanNotes,
+      nextPaymentStatus,
+      nextStockDeducted
+    );
+
+    const orderPatch: Record<string, any> = {
+      notes: encodedNotes,
+    };
+
+    if (patch.status !== undefined) orderPatch.status = nextDbStatus;
+    if (patch.payment !== undefined)
+      orderPatch.payment_method = patch.payment === "CASH" ? "COD" : "GCash";
+    if (patch.paymentDate !== undefined && patch.paymentDate.trim()) {
+      orderPatch.order_date = patch.paymentDate.trim();
+    }
+    if (patch.zoneId !== undefined) orderPatch.zone_id = patch.zoneId;
+    if (patch.street !== undefined)
+      orderPatch.street = patch.street.trim()
+        ? patch.street.trim().slice(0, 100)
+        : null;
+    if (patch.size !== undefined) orderPatch.size = patch.size.trim() || null;
+    if (patch.color !== undefined) orderPatch.color = patch.color.trim() || null;
+    if (patch.addon !== undefined) orderPatch.addon = patch.addon.trim() || null;
+    if (resolvedCustomerId) orderPatch.customer_id = resolvedCustomerId;
+    if (patch.id !== undefined && patch.id.trim() && patch.id.trim() !== id) {
+      orderPatch.order_id = patch.id.trim().slice(0, 30);
+    }
+
+    let targetInquiryId =
+      existingRow?.inquiry_id ?? currentOrder?.inquiryId ?? null;
+
+    if (
+      !targetInquiryId &&
+      (patch.price !== undefined ||
+        patch.title !== undefined ||
+        patch.description !== undefined)
+    ) {
+      const { data: createdInq, error: createInqErr } = await supabase
+        .from("customization_inquiry")
+        .insert({
+          customer_id: resolvedCustomerId,
+          submission_method: "Form",
+          arrangement: (
+            patch.title ??
+            currentOrder?.title ??
+            "Custom Order"
+          ).slice(0, 100),
+          additional_instructions:
+            patch.description ?? currentOrder?.description ?? null,
+          estimated_price: Number(patch.price ?? currentOrder?.price ?? 0),
+          final_price: Number(patch.price ?? currentOrder?.price ?? 0),
+          status:
+            nextDbStatus === "Delivered"
+              ? "Completed"
+              : nextDbStatus === "Cancelled"
+              ? "Cancelled"
+              : "Processing",
+        })
+        .select("inquiry_id")
+        .single();
+
+      if (createInqErr) throw createInqErr;
+      targetInquiryId = createdInq.inquiry_id;
+      orderPatch.inquiry_id = targetInquiryId;
+    }
+
+    const { error } = await supabase
       .from("orders")
       .update(orderPatch)
-      .eq("order_id", id)
-      .select("order_id, inquiry_id, customer_id")
-      .maybeSingle();
+      .eq("order_id", id);
 
     if (error) throw error;
 
-    const targetInquiryId = updatedOrder?.inquiry_id;
     if (targetInquiryId) {
       const inqPatch: Record<string, any> = {};
-      if (patch.title !== undefined) inqPatch.arrangement = patch.title.slice(0, 100);
+      if (patch.title !== undefined)
+        inqPatch.arrangement = patch.title.slice(0, 100);
       if (patch.price !== undefined) {
         inqPatch.estimated_price = Number(patch.price);
         inqPatch.final_price = Number(patch.price);
       }
-      if (patch.description !== undefined) inqPatch.additional_instructions = patch.description;
+      if (patch.description !== undefined)
+        inqPatch.additional_instructions = patch.description;
       if (patch.status !== undefined) {
         inqPatch.status =
-          patch.status === "Paid"
+          nextDbStatus === "Delivered"
             ? "Completed"
-            : patch.status === "Out of Stock"
+            : nextDbStatus === "Cancelled"
             ? "Cancelled"
             : "Processing";
       }
@@ -750,7 +1314,22 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     await fetchAllNormalizedData();
   }
 
+  async function cancelOrder(id: string) {
+    await updateOrder(id, { status: "Cancelled" });
+  }
+
   async function deleteOrder(id: string) {
+    const catalogProductId = extractCatalogProductId(id);
+    if (catalogProductId !== null) {
+      const { error } = await supabase
+        .from("product")
+        .delete()
+        .eq("product_id", catalogProductId);
+      if (error) throw error;
+      await fetchAllNormalizedData();
+      return;
+    }
+
     const { data: row } = await supabase
       .from("orders")
       .select("inquiry_id")
@@ -759,7 +1338,10 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
     await supabase.from("orders").delete().eq("order_id", id);
     if (row?.inquiry_id) {
-      await supabase.from("customization_inquiry").delete().eq("inquiry_id", row.inquiry_id);
+      await supabase
+        .from("customization_inquiry")
+        .delete()
+        .eq("inquiry_id", row.inquiry_id);
     }
     await fetchAllNormalizedData();
   }
@@ -808,10 +1390,15 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
     const dbPatch: Record<string, any> = {};
     if (patch.name !== undefined) dbPatch.item_name = patch.name.slice(0, 100);
-    if (patch.category !== undefined) dbPatch.material_type_id = await resolveMaterialTypeId(patch.category);
-    if (patch.stock !== undefined) dbPatch.stock = Math.max(0, Number(patch.stock));
+    if (patch.category !== undefined)
+      dbPatch.material_type_id = await resolveMaterialTypeId(patch.category);
+    if (patch.stock !== undefined) {
+      dbPatch.stock = Math.max(0, Number(patch.stock));
+      dbPatch.is_available = dbPatch.stock > 0;
+    }
     if (patch.unit !== undefined) dbPatch.unit = patch.unit.slice(0, 20);
-    if (patch.unitPrice !== undefined) dbPatch.unit_price = Math.max(0, Number(patch.unitPrice));
+    if (patch.unitPrice !== undefined)
+      dbPatch.unit_price = Math.max(0, Number(patch.unitPrice));
     if (patch.supplier !== undefined) dbPatch.description = patch.supplier;
     if (patch.supplierLink !== undefined) dbPatch.image_url = patch.supplierLink;
 
@@ -844,7 +1431,10 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
   async function deleteGalleryImage(id: string) {
     const numId = Number(id);
     if (Number.isFinite(numId)) {
-      await supabase.from("gallery_image").delete().eq("gallery_image_id", numId);
+      await supabase
+        .from("gallery_image")
+        .delete()
+        .eq("gallery_image_id", numId);
     } else {
       await supabase.from("gallery_image").delete().eq("image_url", id);
     }
@@ -871,14 +1461,19 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  async function updateCustomizedMaterial(id: string, patch: Partial<CustomizedMaterial>) {
+  async function updateCustomizedMaterial(
+    id: string,
+    patch: Partial<CustomizedMaterial>
+  ) {
     const numId = Number(id);
     if (!Number.isFinite(numId)) return;
 
     const dbPatch: Record<string, any> = {};
     if (patch.name !== undefined) dbPatch.item_name = patch.name.slice(0, 100);
-    if (patch.category !== undefined) dbPatch.material_type_id = await resolveMaterialTypeId(patch.category);
-    if (patch.price !== undefined) dbPatch.unit_price = Math.max(0, Number(patch.price));
+    if (patch.category !== undefined)
+      dbPatch.material_type_id = await resolveMaterialTypeId(patch.category);
+    if (patch.price !== undefined)
+      dbPatch.unit_price = Math.max(0, Number(patch.price));
     if (patch.image !== undefined) dbPatch.image_url = patch.image;
 
     await supabase.from("material").update(dbPatch).eq("material_id", numId);
@@ -892,14 +1487,16 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     await fetchAllNormalizedData();
   }
 
-  // --- PHOTOBOOTH QR & SESSION TRACKING (`photobooth_qr_code` & `photobooth_session`) ---
+  // --- PHOTOBOOTH QR & SESSION TRACKING ---
   async function savePhotoboothQrCode(params: PhotoboothQrRecord) {
     const { error } = await supabase.from("photobooth_qr_code").upsert(
       {
         share_code: params.shareCode,
         preset_id: params.presetId,
         banner_title: params.bannerTitle.slice(0, 80),
-        banner_subtitle: params.bannerSubtitle ? params.bannerSubtitle.slice(0, 100) : null,
+        banner_subtitle: params.bannerSubtitle
+          ? params.bannerSubtitle.slice(0, 100)
+          : null,
         auto_stickers: params.autoStickers,
         customer_id: params.customerId ?? null,
         order_id: params.orderId ?? null,
@@ -934,7 +1531,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     });
   }
 
-  // --- AI CHAT SESSION & MESSAGES (`chat_session` & `chat_message`) ---
+  // --- AI CHAT SESSION & MESSAGES ---
   async function createChatSession(): Promise<number | null> {
     const { data, error } = await supabase
       .from("chat_session")
@@ -968,10 +1565,12 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         products,
         getPrimaryImageIndex,
         setPrimaryImage,
+        deliveryZones,
         orders,
         addOrder,
         submitNormalizedCustomOrder,
         updateOrder,
+        cancelOrder,
         deleteOrder,
         inventory,
         addInventoryItem,

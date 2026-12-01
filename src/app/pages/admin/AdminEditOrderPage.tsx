@@ -1,527 +1,839 @@
 import { useState, useRef, useEffect } from "react";
 import { useNavigate, useParams } from "react-router";
-import { Upload, X, Calendar, Heart, Loader2, Save, ShoppingBag } from "lucide-react";
+import {
+  ArrowLeft,
+  Plus,
+  Upload,
+  X,
+  Calendar,
+  Loader2,
+  Ban,
+  Trash2,
+  Truck,
+} from "lucide-react";
 import { toast } from "sonner";
-import { useAppData, supabase, type Order } from "@/app/context/AppDataContext";
+import {
+  useAppData,
+  supabase,
+  type Order,
+  type OrderLifecycleStatus,
+} from "@/app/context/AppDataContext";
 import { AdminDropdown } from "@/app/components/admin/AdminDropdown";
 
-const STATUS_OPTIONS = ["Available", "Preorder"] as const;
-const CATEGORY_OPTIONS = ["Bouquets", "Themed", "Dolls", "Crafts"];
-const PAYMENT_OPTIONS = ["GCASH", "CASH"];
+const CATEGORIES = ["Bouquets", "Dolls", "Themed", "Crafts"];
+const PRODUCT_STATUS_OPTIONS = ["Available", "Preorder"] as const;
+const ORDER_STATUS_OPTIONS: OrderLifecycleStatus[] = [
+  "Pending",
+  "Processing",
+  "Out for Delivery",
+  "Delivered",
+  "Cancelled",
+];
+const PAYMENT_OPTIONS = ["GCASH", "CASH"] as const;
+const PAYMENT_STATUS_OPTIONS = ["Unpaid", "Paid"] as const;
 
 const inputCls =
   "w-full h-[48px] px-4 bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[10px] font-['Roboto',sans-serif] text-[15px] text-white outline-none focus:border-[#ca498c]/60 placeholder:text-white/30";
 const labelCls =
-  "block font-['Roboto',sans-serif] font-medium text-[22px] text-white/75 mb-2";
+  "block font-['Roboto',sans-serif] font-medium text-[18px] text-white/75 mb-2";
 
-function generateProductId(): string {
-  return `#YC-${Math.floor(1000 + Math.random() * 9000)}`;
-}
-
-function generateCustOrderId(): string {
-  return `#YC-CUST-${Math.floor(1000 + Math.random() * 9000)}`;
-}
-
-function normalizeCatalogStatus(rawStatus?: Order["status"]): "Available" | "Preorder" {
-  return rawStatus === "Preorder" ? "Preorder" : "Available";
-}
-
-function isRealCustomerName(name?: string): boolean {
-  if (!name) return false;
-  const clean = name.trim().toLowerCase();
-  return (
-    clean !== "" &&
-    clean !== "customer" &&
-    clean !== "general customer" &&
-    clean !== "guest customer" &&
-    clean !== "example customers"
-  );
+function normalizeCustomerStatus(status?: Order["status"]): OrderLifecycleStatus {
+  switch (status) {
+    case "Processing":
+      return "Processing";
+    case "Out for Delivery":
+      return "Out for Delivery";
+    case "Delivered":
+    case "Paid":
+      return "Delivered";
+    case "Cancelled":
+    case "Out of Stock":
+      return "Cancelled";
+    default:
+      return "Pending";
+  }
 }
 
 export default function AdminEditOrderPage() {
   const { id: rawId } = useParams<{ id: string }>();
-  const { orders, updateOrder, deleteOrder, addOrder } = useAppData();
+  const {
+    orders,
+    deliveryZones,
+    updateOrder,
+    cancelOrder,
+    deleteOrder,
+    addOrder,
+  } = useAppData();
   const navigate = useNavigate();
-  const fileRef = useRef<HTMLInputElement>(null);
 
-  const id = rawId ? decodeURIComponent(rawId) : "";
-  const order = id ? orders.find((o) => o.id === id) : undefined;
+  const decodedId = rawId ? decodeURIComponent(rawId) : undefined;
+  const isNew = !decodedId || decodedId === "new";
+  const existing = isNew ? undefined : orders.find((o) => o.id === decodedId);
 
-  const isExistingCustOrder = Boolean(order?.id?.toUpperCase().startsWith("#YC-CUST-"));
-
-  // Permanent Product ID (e.g. #YC-8398) that is NOT changed when saving a customer order
-  const [productId, setProductId] = useState(
-    order?.id && !isExistingCustOrder ? order.id : generateProductId()
+  const isExistingCustOrder = Boolean(
+    existing &&
+      (existing.id.trim().toUpperCase().startsWith("#YC-CUST-") ||
+        (existing.customer &&
+          existing.customer.trim() !== "" &&
+          existing.customer.trim() !== "General Customer"))
   );
 
-  const [title, setTitle] = useState(order?.title ?? "");
-  const [price, setPrice] = useState(String(order?.price ?? ""));
-  const [category, setCategory] = useState(order?.category ?? "Bouquets");
-  const [status, setStatus] = useState<"Available" | "Preorder">(
-    normalizeCatalogStatus(order?.status)
+  // Item / Arrangement Details
+  const [title, setTitle] = useState(existing?.title ?? "");
+  const [price, setPrice] = useState(existing ? String(existing.price) : "");
+  const [category, setCategory] = useState(existing?.category ?? "Bouquets");
+  const [productStatus, setProductStatus] = useState<"Available" | "Preorder">(
+    existing?.status === "Preorder" ? "Preorder" : "Available"
   );
-  const [definition, setDefinition] = useState(order?.definition ?? "");
-  const [description, setDescription] = useState(order?.description ?? "");
+  const [orderStatus, setOrderStatus] = useState<OrderLifecycleStatus>(
+    normalizeCustomerStatus(existing?.status)
+  );
+  const [paymentStatus, setPaymentStatus] = useState<"Unpaid" | "Paid">(
+    existing?.paymentStatus ?? (existing?.status === "Paid" ? "Paid" : "Unpaid")
+  );
+  const [description, setDescription] = useState(existing?.description ?? "");
+  const [definition, setDefinition] = useState(existing?.definition ?? "");
+  const [size, setSize] = useState(existing?.size ?? "");
+  const [color, setColor] = useState(existing?.color ?? "");
+  const [addon, setAddon] = useState(existing?.addon ?? "");
 
-  // Order Details: starts empty when opening a product so each new customer order gets a fresh form
+  // Customer & Delivery Details
   const [orderId, setOrderId] = useState(
-    isExistingCustOrder && order ? order.id : ""
+    existing?.id ??
+      (isNew
+        ? `#YC-${Math.floor(1000 + Math.random() * 9000)}`
+        : decodedId || "#YC-0000")
   );
-  const [customer, setCustomer] = useState(
-    isExistingCustOrder && isRealCustomerName(order?.customer) ? order!.customer.trim() : ""
+  const [customer, setCustomer] = useState(existing?.customer ?? "");
+  const [customerPhone, setCustomerPhone] = useState(existing?.customerPhone ?? "");
+  const [customerEmail, setCustomerEmail] = useState(existing?.customerEmail ?? "");
+  const [zoneId, setZoneId] = useState<number | null>(existing?.zoneId ?? null);
+  const [street, setStreet] = useState(existing?.street ?? "");
+  const [payment, setPayment] = useState<"GCASH" | "CASH">(
+    existing?.payment ?? "GCASH"
   );
-  const [payment, setPayment] = useState<"GCASH" | "CASH">(order?.payment ?? "GCASH");
   const [paymentDate, setPaymentDate] = useState(
-    isExistingCustOrder ? (order?.paymentDate ?? "") : ""
+    existing?.paymentDate ?? new Date().toISOString().split("T")[0]
   );
-  const [notes, setNotes] = useState(isExistingCustOrder ? (order?.notes ?? "") : "");
-  const [images, setImages] = useState<string[]>(order?.images ?? []);
-  const [isUploading, setIsUploading] = useState(false);
-  const [isSavingProduct, setIsSavingProduct] = useState(false);
-  const [isSavingOrder, setIsSavingOrder] = useState(false);
+  const [notes, setNotes] = useState(existing?.notes ?? "");
 
-  const isBusy = isSavingProduct || isSavingOrder;
+  // Images
+  const [images, setImages] = useState<string[]>(existing?.images ?? []);
+  const [pendingFiles, setPendingFiles] = useState<File[]>([]);
+  const [showImageForm, setShowImageForm] = useState(false);
+  const [imgUrl, setImgUrl] = useState("");
+  const [isSaving, setIsSaving] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
-  function resetOrderDetailsFields() {
-    setOrderId("");
-    setCustomer("");
-    setPayment("GCASH");
-    setPaymentDate("");
-    setNotes("");
-  }
-
-  // Clear Order Details whenever leaving this page or switching to another product ID
   useEffect(() => {
-    return () => {
-      resetOrderDetailsFields();
-    };
-  }, [id]);
+    if (!existing) return;
+    setTitle(existing.title ?? "");
+    setPrice(String(existing.price ?? 0));
+    setCategory(existing.category ?? "Bouquets");
+    setProductStatus(existing.status === "Preorder" ? "Preorder" : "Available");
+    setOrderStatus(normalizeCustomerStatus(existing.status));
+    setPaymentStatus(
+      existing.paymentStatus ?? (existing.status === "Paid" ? "Paid" : "Unpaid")
+    );
+    setDescription(existing.description ?? "");
+    setDefinition(existing.definition ?? "");
+    setSize(existing.size ?? "");
+    setColor(existing.color ?? "");
+    setAddon(existing.addon ?? "");
+    setOrderId(existing.id);
+    setCustomer(existing.customer ?? "");
+    setCustomerPhone(existing.customerPhone ?? "");
+    setCustomerEmail(existing.customerEmail ?? "");
+    setZoneId(existing.zoneId ?? null);
+    setStreet(existing.street ?? "");
+    setPayment(existing.payment ?? "GCASH");
+    setPaymentDate(
+      existing.paymentDate ?? new Date().toISOString().split("T")[0]
+    );
+    setNotes(existing.notes ?? "");
+    setImages(existing.images ?? []);
+  }, [existing]);
 
-  function handleCustomerChange(value: string) {
-    setCustomer(value);
+  const selectedZone = deliveryZones.find((z) => z.id === zoneId) ?? null;
+  const zoneDropdownOptions = [
+    "Unassigned / Other Area",
+    ...deliveryZones.map(
+      (z) =>
+        `${z.zoneName}${z.city ? ` (${z.city})` : ""}${
+          z.isFreeDelivery ? " - Free Delivery" : ""
+        }`
+    ),
+  ];
+  const selectedZoneLabel = selectedZone
+    ? `${selectedZone.zoneName}${selectedZone.city ? ` (${selectedZone.city})` : ""}${
+        selectedZone.isFreeDelivery ? " - Free Delivery" : ""
+      }`
+    : "Unassigned / Other Area";
 
-    if (value.trim()) {
-      if (!orderId.trim().toUpperCase().startsWith("#YC-CUST-")) {
-        setOrderId(generateCustOrderId());
-      }
-      if (!paymentDate.trim()) {
-        setPaymentDate(new Date().toISOString().split("T")[0]);
-      }
-    } else if (!isExistingCustOrder) {
-      setOrderId("");
+  function handleZoneChange(label: string) {
+    if (label === "Unassigned / Other Area") {
+      setZoneId(null);
+      return;
     }
+    const matched = deliveryZones.find(
+      (z) =>
+        `${z.zoneName}${z.city ? ` (${z.city})` : ""}${
+          z.isFreeDelivery ? " - Free Delivery" : ""
+        }` === label
+    );
+    setZoneId(matched ? matched.id : null);
   }
 
-  async function handleFiles(files: FileList | null) {
-    if (!files || files.length === 0) return;
-    setIsUploading(true);
-    try {
-      const newUrls: string[] = [];
-      for (const file of Array.from(files)) {
-        const fileExt = file.name.split(".").pop();
-        const fileName = `product-${Date.now()}-${Math.random().toString(36).substring(2)}.${fileExt}`;
-        const filePath = `products/${fileName}`;
-
-        const { error: uploadError } = await supabase.storage.from("images").upload(filePath, file);
-        if (uploadError) throw uploadError;
-
-        const { data } = supabase.storage.from("images").getPublicUrl(filePath);
-        newUrls.push(data.publicUrl);
-      }
-      setImages((prev) => [...prev, ...newUrls]);
-      toast.success("Images uploaded to cloud.");
-    } catch (error) {
-      console.error("Upload error:", error);
-      toast.error("Failed to upload images.");
-    } finally {
-      setIsUploading(false);
-      if (fileRef.current) fileRef.current.value = "";
-    }
+  function handleExit() {
+    navigate(isExistingCustOrder ? "/admin/order-list" : "/admin/orders");
   }
 
-  function handleSetPrimary(idx: number) {
-    setImages((prev) => {
-      const updated = [...prev];
-      const [selected] = updated.splice(idx, 1);
-      updated.unshift(selected);
-      return updated;
+  function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []);
+    if (files.length === 0) return;
+
+    files.forEach((file) => {
+      const previewUrl = URL.createObjectURL(file);
+      setImages((prev) => [...prev, previewUrl]);
+      setPendingFiles((prev) => [...prev, file]);
     });
-    toast.success("Set as main product image.");
+
+    if (fileInputRef.current) fileInputRef.current.value = "";
   }
 
+  function handleAddImageUrl() {
+    if (!imgUrl.trim()) return;
+    setImages((prev) => [...prev, imgUrl.trim()]);
+    setImgUrl("");
+    setShowImageForm(false);
+  }
+
+  function handleRemoveImage(idx: number) {
+    const target = images[idx];
+    if (target?.startsWith("blob:")) {
+      URL.revokeObjectURL(target);
+      const blobIndex = images
+        .slice(0, idx)
+        .filter((u) => u.startsWith("blob:")).length;
+      setPendingFiles((prev) => prev.filter((_, i) => i !== blobIndex));
+    }
+    setImages((prev) => prev.filter((_, i) => i !== idx));
+  }
+
+  async function uploadImagesToStorage(): Promise<string[]> {
+    const keptUrls = images.filter((u) => !u.startsWith("blob:"));
+    const uploadedUrls: string[] = [];
+
+    for (const file of pendingFiles) {
+      const fileExt = file.name.split(".").pop() || "png";
+      const fileName = `order-${Date.now()}-${Math.random()
+        .toString(36)
+        .substring(2, 8)}.${fileExt}`;
+
+      const { error: uploadError } = await supabase.storage
+        .from("product-images")
+        .upload(fileName, file, { upsert: true });
+
+      if (uploadError) {
+        console.warn("Supabase Storage upload fallback:", uploadError.message);
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result as string);
+          reader.onerror = reject;
+          reader.readAsDataURL(file);
+        });
+        uploadedUrls.push(dataUrl);
+      } else {
+        const {
+          data: { publicUrl },
+        } = supabase.storage.from("product-images").getPublicUrl(fileName);
+        uploadedUrls.push(publicUrl);
+      }
+    }
+
+    return [...keptUrls, ...uploadedUrls];
+  }
+
+  // Save Catalog Product (#YC-XXXX with Available or Preorder)
   async function handleSaveProduct() {
     if (!title.trim()) {
-      toast.error("Please fill in Title.");
+      toast.error("Product title is required.");
       return;
     }
 
-    const preservedProductId = productId.trim() || order?.id || generateProductId();
-
-    setIsSavingProduct(true);
+    setIsSaving(true);
     try {
+      const finalImages = await uploadImagesToStorage();
+      const rawIdTrimmed = orderId.trim();
+      const cleanProductId = rawIdTrimmed.toUpperCase().startsWith("#YC-CUST-")
+        ? `#YC-${Math.floor(1000 + Math.random() * 9000)}`
+        : rawIdTrimmed.startsWith("#")
+        ? rawIdTrimmed
+        : `#YC-${rawIdTrimmed.replace(/^YC-/i, "")}`;
+
       const payload: Order = {
-        id: isExistingCustOrder && order ? order.id : preservedProductId,
+        id: cleanProductId,
         title: title.trim(),
-        price: Number(price || 0),
+        price: Number(price) || 0,
         category,
-        status: isExistingCustOrder && order ? order.status : status,
+        status: productStatus,
         description: description.trim(),
-        definition,
-        customer: isExistingCustOrder ? customer.trim() : "",
-        payment,
-        paymentDate: isExistingCustOrder
-          ? paymentDate.trim() || new Date().toISOString().split("T")[0]
-          : order?.paymentDate || new Date().toISOString().split("T")[0],
-        notes: isExistingCustOrder ? notes.trim() : order?.notes || "",
-        images,
+        definition: definition.trim(),
+        size: size.trim(),
+        color: color.trim(),
+        addon: addon.trim(),
+        customer: "",
+        payment: "GCASH",
+        paymentDate: new Date().toISOString().split("T")[0],
+        notes: notes.trim(),
+        images: finalImages,
       };
 
-      if (order) {
-        await updateOrder(order.id, payload);
-        toast.success("Product saved successfully.");
+      if (existing && !isExistingCustOrder) {
+        await updateOrder(existing.id, payload);
+        toast.success(`Product "${payload.title}" updated (${productStatus})!`);
       } else {
         await addOrder(payload);
-        toast.success("New product saved successfully!");
+        toast.success(`Product "${payload.title}" added (${productStatus})!`);
       }
 
-      resetOrderDetailsFields();
-      navigate(isExistingCustOrder ? "/admin/order-list" : "/admin/orders");
+      navigate("/admin/orders");
     } catch (err: any) {
       console.error("Save product error:", err);
-      toast.error(err?.message ? `Database error: ${err.message}` : "Failed to save product.");
+      toast.error(
+        err?.message ? `Database error: ${err.message}` : "Failed to save product."
+      );
     } finally {
-      setIsSavingProduct(false);
+      setIsSaving(false);
     }
   }
 
+  // Save Customer Order (#YC-CUST-XXXX)
   async function handleSaveOrder() {
     if (!title.trim()) {
-      toast.error("Please fill in Title before saving an order.");
+      toast.error("Arrangement / order title is required.");
+      return;
+    }
+    if (!customer.trim()) {
+      toast.error("Customer name is required to place an order.");
       return;
     }
 
-    const trimmedCustomer = customer.trim();
-    if (!trimmedCustomer) {
-      toast.error("Please enter a Customer name in Order Details.");
-      return;
-    }
-
-    setIsSavingOrder(true);
+    setIsSaving(true);
     try {
-      const custOrderId = orderId.trim().toUpperCase().startsWith("#YC-CUST-")
-        ? orderId.trim().toUpperCase()
-        : generateCustOrderId();
+      const finalImages = await uploadImagesToStorage();
+      const rawIdTrimmed = orderId.trim();
+      const cleanCustOrderId = rawIdTrimmed
+        .toUpperCase()
+        .startsWith("#YC-CUST-")
+        ? rawIdTrimmed
+        : `#YC-CUST-${
+            rawIdTrimmed.replace(/^#?(YC-CUST-|YC-)?/i, "") ||
+            Math.floor(1000 + Math.random() * 9000)
+          }`;
 
       const customerOrderPayload: Order = {
-        id: custOrderId,
+        id: cleanCustOrderId,
         title: title.trim(),
-        price: Number(price || 0),
+        price: Number(price) || 0,
         category,
-        status: "Pending",
+        status: isExistingCustOrder ? orderStatus : "Pending",
+        paymentStatus,
         description: description.trim(),
-        definition,
-        customer: trimmedCustomer,
+        definition: definition.trim(),
+        size: size.trim(),
+        color: color.trim(),
+        addon: addon.trim(),
+        customer: customer.trim(),
+        customerPhone: customerPhone.trim(),
+        customerEmail: customerEmail.trim(),
+        zoneId,
+        street: street.trim(),
         payment,
-        paymentDate: paymentDate.trim() || new Date().toISOString().split("T")[0],
+        paymentDate:
+          paymentDate.trim() || new Date().toISOString().split("T")[0],
         notes: notes.trim(),
-        images,
+        images: finalImages,
       };
 
-      await addOrder(customerOrderPayload);
-      toast.success(`Order ${custOrderId} saved for ${trimmedCustomer}.`);
-      resetOrderDetailsFields();
+      if (isExistingCustOrder && existing) {
+        await updateOrder(existing.id, customerOrderPayload);
+        toast.success(`Order ${cleanCustOrderId} updated!`);
+      } else {
+        await addOrder(customerOrderPayload);
+        toast.success(`Order ${cleanCustOrderId} added to Order List!`);
+      }
+
       navigate("/admin/order-list");
     } catch (err: any) {
       console.error("Save order error:", err);
-      toast.error(err?.message ? `Database error: ${err.message}` : "Failed to save order.");
+      toast.error(
+        err?.message ? `Database error: ${err.message}` : "Failed to save order."
+      );
     } finally {
-      setIsSavingOrder(false);
+      setIsSaving(false);
     }
   }
 
-  async function handleDelete() {
-    if (!order) {
-      resetOrderDetailsFields();
-      navigate("/admin/orders");
+  async function handleDeleteOrCancel() {
+    if (!existing) {
+      handleExit();
       return;
     }
 
-    setIsSavingProduct(true);
+    setIsSaving(true);
     try {
-      await deleteOrder(order.id);
-      toast.success("Deleted successfully.");
-      resetOrderDetailsFields();
-      navigate("/admin/orders");
+      if (isExistingCustOrder) {
+        await cancelOrder(existing.id);
+        toast.success(
+          `Order ${existing.id} marked as Cancelled and inventory restored.`
+        );
+        navigate("/admin/order-list");
+      } else {
+        await deleteOrder(existing.id);
+        toast.success("Product deleted from catalog.");
+        navigate("/admin/orders");
+      }
     } catch (err: any) {
-      console.error("Delete error:", err);
-      toast.error(err?.message ? `Database error: ${err.message}` : "Failed to delete.");
+      console.error("Action error:", err);
+      toast.error(err?.message || "Action failed.");
     } finally {
-      setIsSavingProduct(false);
+      setIsSaving(false);
     }
-  }
-
-  function handleCancel() {
-    resetOrderDetailsFields();
-    navigate(-1);
   }
 
   return (
     <div className="text-white">
+      {/* Page Header */}
       <div className="flex flex-wrap items-start justify-between gap-4 mb-6">
         <div>
-          <h1 className="font-['Crimson_Text',serif] text-[64px] text-white leading-tight">
-            {order ? "Edit Order" : "Add New Product"}
+          <h1 className="font-['Crimson_Text',serif] text-[56px] text-white leading-tight">
+            {isNew
+              ? "Add Product / Order"
+              : isExistingCustOrder
+              ? "Edit Customer Order"
+              : "Edit Catalog Product"}
           </h1>
-          <p className="font-['Roboto',sans-serif] text-[24px] text-white leading-snug">
-            {order ? "Update product details or create a customer order." : "Create a new product catalog item."}
+          <p className="font-['Roboto',sans-serif] text-[20px] text-white/75">
+            {isExistingCustOrder
+              ? "Update customer contact, delivery zone, quoted price, and fulfillment stage."
+              : "Save to catalog (Available/Preorder) or create a manual customer order."}
           </p>
         </div>
 
-        <div className="flex items-center gap-3 mt-2">
+        <div className="flex flex-wrap items-center gap-3 mt-2">
           <button
             type="button"
-            onClick={handleCancel}
-            className="h-[72px] px-8 bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[15px] font-['Roboto',sans-serif] font-medium text-[20px] text-[rgba(255,255,255,0.74)] hover:border-white/40 transition-colors cursor-pointer"
+            onClick={handleExit}
+            disabled={isSaving}
+            className="h-[64px] px-6 bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[15px] font-['Roboto',sans-serif] font-medium text-[18px] text-white/80 hover:border-white/50 hover:text-white transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-2"
           >
-            Cancel
+            <ArrowLeft className="w-5 h-5" />
+            Exit
           </button>
+
           <button
             type="button"
-            onClick={handleSaveProduct}
-            disabled={isBusy}
-            className="h-[72px] px-8 bg-[#ca498c] border border-[rgba(255,255,255,0.25)] rounded-[15px] font-['Roboto',sans-serif] font-semibold text-[22px] text-white hover:bg-[#b83d7a] transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-2"
+            onClick={handleDeleteOrCancel}
+            disabled={isSaving}
+            className="h-[64px] px-6 bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[15px] font-['Roboto',sans-serif] font-medium text-[18px] text-red-400 hover:border-red-500/50 transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-2"
           >
-            {isSavingProduct ? (
-              <Loader2 className="w-6 h-6 animate-spin" />
+            {isExistingCustOrder ? (
+              <>
+                <Ban className="w-5 h-5" />
+                Cancel Order
+              </>
             ) : (
-              <Save className="w-5 h-5" />
+              <>
+                <Trash2 className="w-5 h-5" />
+                {isNew ? "Discard" : "Delete"}
+              </>
             )}
-            {isSavingProduct ? "Saving..." : "Save Product"}
+          </button>
+
+          {!isExistingCustOrder && (
+            <button
+              type="button"
+              onClick={handleSaveProduct}
+              disabled={isSaving}
+              className="h-[64px] px-6 bg-[#140e11] border border-[#ca498c] rounded-[15px] font-['Roboto',sans-serif] font-semibold text-[18px] text-[#ca498c] hover:bg-[#ca498c]/15 transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-2"
+            >
+              {isSaving && <Loader2 className="w-5 h-5 animate-spin" />}
+              Save Product
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleSaveOrder}
+            disabled={isSaving}
+            className="h-[64px] px-6 bg-[#ca498c] border border-[rgba(255,255,255,0.25)] rounded-[15px] font-['Roboto',sans-serif] font-semibold text-[18px] text-white hover:bg-[#b83d7a] transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-2"
+          >
+            {isSaving && <Loader2 className="w-5 h-5 animate-spin" />}
+            {isExistingCustOrder ? "Save Changes" : "Save Customer Order"}
           </button>
         </div>
       </div>
 
+      {/* Main 2-column form */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 mb-6">
-        <div className="bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[15px] p-6">
-          <h2 className="font-['Roboto',sans-serif] font-bold text-[23px] text-white/75 mb-6">
-            Product Information
+        {/* Left Card: Arrangement & Product Details */}
+        <div className="bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[15px] p-6 flex flex-col gap-5">
+          <h2 className="font-['Roboto',sans-serif] font-bold text-[22px] text-white/85">
+            {isExistingCustOrder ? "Arrangement Details" : "Product Details"}
           </h2>
-          <div className="flex flex-col gap-5">
-            <div>
-              <label className={labelCls}>Product ID</label>
-              <input
-                value={productId}
-                onChange={(e) => setProductId(e.target.value)}
-                placeholder="#YC-8398"
-                className={inputCls}
-              />
-            </div>
-            <div>
-              <label className={labelCls}>Title</label>
-              <input
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                placeholder="e.g. Sunflower Fuzzy Bouquet"
-                className={inputCls}
-              />
-            </div>
+
+          <div>
+            <label className={labelCls}>Title / Arrangement Name</label>
+            <input
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="e.g. Lily Gold Purple Bouquet"
+              className={inputCls}
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className={labelCls}>Price (₱)</label>
               <input
                 type="number"
+                min="0"
                 value={price}
                 onChange={(e) => setPrice(e.target.value)}
-                placeholder="0"
+                placeholder="e.g. 170"
+                className={inputCls}
+              />
+            </div>
+
+            <div>
+              <label className={labelCls}>Category</label>
+              <AdminDropdown
+                options={CATEGORIES}
+                value={category}
+                onChange={setCategory}
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {isExistingCustOrder ? (
+              <>
+                <div>
+                  <label className={labelCls}>Fulfillment Status</label>
+                  <AdminDropdown
+                    options={[...ORDER_STATUS_OPTIONS]}
+                    value={orderStatus}
+                    onChange={(v) => setOrderStatus(v as OrderLifecycleStatus)}
+                  />
+                </div>
+                <div>
+                  <label className={labelCls}>Payment Status</label>
+                  <AdminDropdown
+                    options={[...PAYMENT_STATUS_OPTIONS]}
+                    value={paymentStatus}
+                    onChange={(v) => setPaymentStatus(v as "Unpaid" | "Paid")}
+                  />
+                </div>
+              </>
+            ) : (
+              <div>
+                <label className={labelCls}>Catalog Status</label>
+                <AdminDropdown
+                  options={[...PRODUCT_STATUS_OPTIONS]}
+                  value={productStatus}
+                  onChange={(v) =>
+                    setProductStatus(v as "Available" | "Preorder")
+                  }
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+              <label className={labelCls}>Size</label>
+              <input
+                value={size}
+                onChange={(e) => setSize(e.target.value)}
+                placeholder="e.g. Medium"
                 className={inputCls}
               />
             </div>
             <div>
-              <label className={labelCls}>Category</label>
-              <AdminDropdown options={CATEGORY_OPTIONS} value={category} onChange={setCategory} />
-            </div>
-            <div>
-              <label className={labelCls}>Status</label>
-              <AdminDropdown
-                options={[...STATUS_OPTIONS]}
-                value={status}
-                onChange={(v) => setStatus(v as "Available" | "Preorder")}
+              <label className={labelCls}>Color</label>
+              <input
+                value={color}
+                onChange={(e) => setColor(e.target.value)}
+                placeholder="e.g. Pastel Pink"
+                className={inputCls}
               />
             </div>
             <div>
-              <label className={labelCls}>Definition</label>
-              <textarea
-                value={definition}
-                onChange={(e) => setDefinition(e.target.value)}
-                rows={3}
-                className="w-full px-4 py-3 bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[10px] font-['Roboto',sans-serif] text-[15px] text-white outline-none focus:border-[#ca498c]/60 resize-none"
-              />
-            </div>
-            <div>
-              <label className={labelCls}>Description</label>
-              <textarea
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                rows={3}
-                placeholder="Product description..."
-                className="w-full px-4 py-3 bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[10px] font-['Roboto',sans-serif] text-[15px] text-white outline-none focus:border-[#ca498c]/60 resize-none"
+              <label className={labelCls}>Add-on / Theme</label>
+              <input
+                value={addon}
+                onChange={(e) => setAddon(e.target.value)}
+                placeholder="e.g. Rapunzel"
+                className={inputCls}
               />
             </div>
           </div>
+
+          <div>
+            <label className={labelCls}>Description / Instructions</label>
+            <textarea
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              rows={3}
+              placeholder="Write detailed description or customer request..."
+              className="w-full px-4 py-3 bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[10px] font-['Roboto',sans-serif] text-[15px] text-white outline-none focus:border-[#ca498c]/60 resize-none"
+            />
+          </div>
+
+          {!isExistingCustOrder && (
+            <div>
+              <label className={labelCls}>Product Specification Summary</label>
+              <textarea
+                value={definition}
+                onChange={(e) => setDefinition(e.target.value)}
+                rows={2}
+                placeholder="Dimensions, stem count, or packaging notes..."
+                className="w-full px-4 py-3 bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[10px] font-['Roboto',sans-serif] text-[15px] text-white outline-none focus:border-[#ca498c]/60 resize-none"
+              />
+            </div>
+          )}
         </div>
 
-        <div className="bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[15px] p-6 flex flex-col justify-between">
-          <div>
-            <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
-              <h2 className="font-['Roboto',sans-serif] font-bold text-[23px] text-white/75">
-                Order Details
-              </h2>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleSaveOrder}
-                  disabled={isBusy}
-                  className="h-[48px] px-5 bg-[#ca498c] border border-[rgba(255,255,255,0.25)] rounded-[15px] font-['Roboto',sans-serif] font-semibold text-[18px] text-white hover:bg-[#b83d7a] transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 flex items-center gap-2"
-                >
-                  {isSavingOrder ? (
-                    <Loader2 className="w-5 h-5 animate-spin" />
-                  ) : (
-                    <ShoppingBag className="w-5 h-5" />
-                  )}
-                  {isSavingOrder ? "Saving..." : "Save Order"}
-                </button>
-                {order && (
-                  <button
-                    type="button"
-                    onClick={handleDelete}
-                    disabled={isBusy}
-                    className="h-[48px] px-5 bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[15px] font-['Roboto',sans-serif] font-medium text-[18px] text-[rgba(233,44,44,0.74)] hover:border-red-500/40 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
-                  >
-                    Delete Order
-                  </button>
-                )}
-              </div>
+        {/* Right Card: Customer, Delivery & Payment */}
+        <div className="bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[15px] p-6 flex flex-col gap-5">
+          <div className="flex items-center justify-between">
+            <h2 className="font-['Roboto',sans-serif] font-bold text-[22px] text-white/85">
+              Customer & Delivery Details
+            </h2>
+            {!isExistingCustOrder && (
+              <span className="text-xs text-white/50">
+                Required for Customer Orders
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className={labelCls}>Order / Item ID</label>
+              <input
+                value={orderId}
+                onChange={(e) => setOrderId(e.target.value)}
+                placeholder="#YC-CUST-1001"
+                className={inputCls}
+              />
             </div>
 
-            <div className="flex flex-col gap-5">
+            <div>
+              <label className={labelCls}>Customer Name</label>
+              <input
+                value={customer}
+                onChange={(e) => setCustomer(e.target.value)}
+                placeholder="Customer full name"
+                className={inputCls}
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className={labelCls}>Phone Number</label>
+              <input
+                value={customerPhone}
+                onChange={(e) => setCustomerPhone(e.target.value)}
+                placeholder="09XXXXXXXXX"
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className={labelCls}>Email (Optional)</label>
+              <input
+                value={customerEmail}
+                onChange={(e) => setCustomerEmail(e.target.value)}
+                placeholder="customer@email.com"
+                className={inputCls}
+              />
+            </div>
+          </div>
+
+          <div className="border-t border-white/10 pt-4">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-white/60 flex items-center gap-1.5">
+                <Truck className="w-3.5 h-3.5 text-[#ca498c]" />
+                Delivery Zone & Address
+              </span>
+              {selectedZone && (
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-xs font-medium ${
+                    selectedZone.isFreeDelivery
+                      ? "bg-emerald-500/20 text-emerald-400"
+                      : "bg-amber-500/20 text-amber-300"
+                  }`}
+                >
+                  {selectedZone.isFreeDelivery
+                    ? "Free Delivery"
+                    : "Standard Delivery"}
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-col gap-4">
               <div>
-                <label className={labelCls}>Order ID</label>
-                <input
-                  value={orderId}
-                  onChange={(e) => setOrderId(e.target.value)}
-                  placeholder="Empty until customer is entered (#YC-CUST-XXXX)..."
-                  className={inputCls}
-                />
-              </div>
-              <div>
-                <label className={labelCls}>Customer</label>
-                <input
-                  value={customer}
-                  onChange={(e) => handleCustomerChange(e.target.value)}
-                  placeholder="Enter customer name..."
-                  className={inputCls}
-                />
-              </div>
-              <div>
-                <label className={labelCls}>Payment Method</label>
+                <label className={labelCls}>Service Zone</label>
                 <AdminDropdown
-                  options={PAYMENT_OPTIONS}
-                  value={payment}
-                  onChange={(v) => setPayment(v as "GCASH" | "CASH")}
+                  options={zoneDropdownOptions}
+                  value={selectedZoneLabel}
+                  onChange={handleZoneChange}
                 />
               </div>
               <div>
-                <label className={labelCls}>Payment Date</label>
-                <div className="relative">
-                  <input
-                    value={paymentDate}
-                    onChange={(e) => setPaymentDate(e.target.value)}
-                    placeholder="e.g. 2026-11-23"
-                    className={`${inputCls} pr-10`}
-                  />
-                  <Calendar className="absolute right-3 top-1/2 -translate-y-1/2 w-5 h-5 text-white/50 pointer-events-none" />
-                </div>
-              </div>
-              <div>
-                <label className={labelCls}>Notes (Optional)</label>
-                <textarea
-                  value={notes}
-                  onChange={(e) => setNotes(e.target.value)}
-                  rows={3}
-                  className="w-full px-4 py-3 bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[10px] font-['Roboto',sans-serif] text-[15px] text-white outline-none focus:border-[#ca498c]/60 resize-none"
+                <label className={labelCls}>Street / Barangay Address</label>
+                <input
+                  value={street}
+                  onChange={(e) => setStreet(e.target.value)}
+                  placeholder="House/Unit No., Street, Barangay"
+                  className={inputCls}
                 />
               </div>
             </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className={labelCls}>Payment Method</label>
+              <AdminDropdown
+                options={[...PAYMENT_OPTIONS]}
+                value={payment}
+                onChange={(v) => setPayment(v as "GCASH" | "CASH")}
+              />
+            </div>
+
+            <div>
+              <label className={labelCls}>Order / Payment Date</label>
+              <div className="relative">
+                <input
+                  value={paymentDate}
+                  onChange={(e) => setPaymentDate(e.target.value)}
+                  placeholder="YYYY-MM-DD"
+                  className={`${inputCls} pr-10`}
+                />
+                <Calendar className="absolute right-3 top-1/2 -translate-y-1/2 w-5 h-5 text-white/50 pointer-events-none" />
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label className={labelCls}>Notes</label>
+            <textarea
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              rows={2}
+              placeholder="Delivery landmarks or order notes..."
+              className="w-full px-4 py-3 bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[10px] font-['Roboto',sans-serif] text-[15px] text-white outline-none focus:border-[#ca498c]/60 resize-none"
+            />
           </div>
         </div>
       </div>
 
+      {/* Product / Reference Image Upload Box */}
       <div className="bg-[#140e11] border border-[rgba(255,255,255,0.25)] rounded-[15px] p-6">
-        <h2 className="font-['Roboto',sans-serif] font-bold text-[23px] text-white/75 mb-1">
-          Attach Product Image
-        </h2>
-        <p className="font-['Roboto',sans-serif] text-[18px] text-white/75 mb-5">
-          Click the heart icon on an image to set it as the primary cover photo for the shop.
-        </p>
-        <div className="flex flex-wrap gap-4">
+        <div className="flex items-center justify-between mb-5">
+          <div>
+            <h2 className="font-['Roboto',sans-serif] font-bold text-[22px] text-white/85">
+              Images
+            </h2>
+            <p className="text-sm text-white/50 mt-0.5">
+              Upload photos from your computer or paste an image URL.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              onChange={handleFileUpload}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="h-[46px] px-4 bg-[#ca498c] rounded-[10px] flex items-center gap-2 text-sm text-white font-medium hover:bg-[#b83d7a] transition-colors cursor-pointer"
+            >
+              <Upload className="w-4 h-4" />
+              Upload Photo
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowImageForm((v) => !v)}
+              className="h-[46px] px-4 bg-[#140e11] border border-white/25 rounded-[10px] flex items-center gap-2 text-sm text-white/80 hover:border-white/50 transition-colors cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              Add URL
+            </button>
+          </div>
+        </div>
+
+        {showImageForm && (
+          <div className="flex gap-3 mb-5">
+            <input
+              value={imgUrl}
+              onChange={(e) => setImgUrl(e.target.value)}
+              placeholder="Paste image URL (https://...)..."
+              className={`${inputCls} flex-1`}
+            />
+            <button
+              type="button"
+              onClick={handleAddImageUrl}
+              className="h-[48px] px-5 bg-[#ca498c] rounded-[10px] text-sm font-medium text-white hover:bg-[#b83d7a] cursor-pointer"
+            >
+              Add
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowImageForm(false)}
+              className="h-[48px] px-4 bg-white/10 rounded-[10px] text-sm text-white/70 hover:bg-white/15 cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-4">
+          {images.map((src, idx) => (
+            <div
+              key={idx}
+              className="relative group h-[180px] rounded-[15px] overflow-hidden border border-white/20 bg-white/5"
+            >
+              <img
+                src={src}
+                alt={`Image ${idx + 1}`}
+                className="w-full h-full object-cover"
+              />
+              <button
+                type="button"
+                onClick={() => handleRemoveImage(idx)}
+                aria-label="Remove image"
+                className="absolute top-2 right-2 w-7 h-7 rounded-full bg-black/75 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          ))}
+
           <button
             type="button"
-            onClick={() => fileRef.current?.click()}
-            disabled={isUploading}
-            className="w-[195px] h-[177px] bg-[#140e11] border border-dashed border-[rgba(255,255,255,0.25)] rounded-[12px] flex flex-col items-center justify-center gap-3 hover:border-[#ca498c]/60 transition-colors cursor-pointer disabled:opacity-50"
+            onClick={() => fileInputRef.current?.click()}
+            className="h-[180px] border-2 border-dashed border-[rgba(255,255,255,0.25)] rounded-[15px] flex flex-col items-center justify-center gap-2 text-white/40 hover:border-[#ca498c]/60 hover:text-white/70 transition-colors cursor-pointer"
           >
-            {isUploading ? <Loader2 className="w-8 h-8 text-white/60 animate-spin" /> : <Upload className="w-10 h-10 text-white/60" />}
-            <span className="font-['Roboto',sans-serif] text-[14px] text-white/75">
-              {isUploading ? "Uploading..." : "Click to upload image"}
-            </span>
+            <Plus className="w-7 h-7" />
+            <span className="text-xs font-medium">Upload Image</span>
           </button>
-          <input
-            ref={fileRef}
-            type="file"
-            accept="image/*"
-            multiple
-            className="hidden"
-            onChange={(e) => handleFiles(e.target.files)}
-          />
-
-          {images.map((src, i) => {
-            const isPrimary = i === 0;
-
-            return (
-              <div
-                key={i}
-                className="relative group w-[166px] h-[177px] rounded-[12px] overflow-hidden border border-[rgba(255,255,255,0.25)]"
-              >
-                <img src={src} alt="" className="w-full h-full object-cover" />
-
-                <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => handleSetPrimary(i)}
-                    className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
-                      isPrimary ? "bg-[#ca498c] text-white" : "bg-black/60 text-white hover:bg-[#ca498c]/70"
-                    }`}
-                    title={isPrimary ? "Main Cover Photo" : "Set as Cover Photo"}
-                  >
-                    <Heart className={`w-4 h-4 ${isPrimary ? "fill-white text-white" : "text-white"}`} />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setImages((prev) => prev.filter((_, idx) => idx !== i))}
-                    className="w-9 h-9 bg-black/60 rounded-full flex items-center justify-center hover:bg-red-600/80 transition-colors cursor-pointer"
-                  >
-                    <X className="w-4 h-4 text-white" />
-                  </button>
-                </div>
-
-                {isPrimary && (
-                  <span className="absolute bottom-2 left-2 bg-[#ca498c] text-white text-[10px] font-bold px-2 py-0.5 rounded-full pointer-events-none">
-                    MAIN
-                  </span>
-                )}
-              </div>
-            );
-          })}
         </div>
       </div>
     </div>
