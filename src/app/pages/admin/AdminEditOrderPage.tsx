@@ -72,6 +72,7 @@ function collectUsedCatalogNumbers(
 
   const scanList = (list: Array<Record<string, any>>) => {
     for (const item of list) {
+      if (item?.isCatalogProduct === false) continue;
       const candidates = [item?.id, item?.orderId, item?.order_code, item?.code];
       for (const rawVal of candidates) {
         if (rawVal === null || rawVal === undefined) continue;
@@ -138,12 +139,9 @@ export default function AdminEditOrderPage() {
   const isNew = !decodedId || decodedId === "new";
   const existing = isNew ? undefined : orders.find((o) => o.id === decodedId);
 
+  // Any row loaded from the Supabase `orders` table has `isCatalogProduct === false`
   const isExistingCustOrder = Boolean(
-    existing &&
-      (existing.id.trim().toUpperCase().startsWith("#YC-CUST-") ||
-        (existing.customer &&
-          existing.customer.trim() !== "" &&
-          existing.customer.trim() !== "General Customer"))
+    existing && existing.isCatalogProduct !== true
   );
 
   // Item / Arrangement Details
@@ -238,6 +236,7 @@ export default function AdminEditOrderPage() {
     setColor(existing.color ?? "");
     setAddon(existing.addon ?? "");
     setOrderId(existing.id);
+    setHasManualIdEdit(false);
     setCustomer(existing.customer ?? "");
     setCustomerPhone(existing.customerPhone ?? "");
     setCustomerEmail(existing.customerEmail ?? "");
@@ -253,8 +252,8 @@ export default function AdminEditOrderPage() {
     setImages(existing.images ?? []);
   }, [existing]);
 
-  // When a user starts typing a customer name on a catalog item (#YC-5),
-  // automatically swap the Order / Item ID to a valid #YC-CUST-... ID.
+  // When creating a new customer order from a catalog item (#YC-5),
+  // swap the Order / Item ID to a #YC-CUST-... ID.
   function handleCustomerNameChange(value: string) {
     setCustomer(value);
     if (
@@ -491,6 +490,7 @@ export default function AdminEditOrderPage() {
 
       const payload: Order = {
         id: cleanProductId,
+        isCatalogProduct: true,
         title: title.trim(),
         price: Number(price) || 0,
         category,
@@ -526,7 +526,7 @@ export default function AdminEditOrderPage() {
     }
   }
 
-  // Save Customer Order (#YC-CUST-XXXX) + `order_item` + `order_item_material`
+  // Save Customer Order + `order_item` + `order_item_material`
   async function handleSaveOrder() {
     if (!title.trim()) {
       toast.error("Arrangement / order title is required.");
@@ -540,17 +540,17 @@ export default function AdminEditOrderPage() {
     setIsSaving(true);
     try {
       const finalImages = await uploadImagesToStorage();
-      const rawIdTrimmed = orderId.trim().toUpperCase();
-      const cleanCustOrderId = isExistingCustOrder
-        ? rawIdTrimmed.startsWith("#YC-CUST-")
+      const rawIdTrimmed = orderId.trim();
+
+      // Keep the existing order_id (e.g. #YC-7912 or #YC-CUST-8196) unless manually changed
+      const cleanCustOrderId =
+        isExistingCustOrder && existing
+          ? hasManualIdEdit && rawIdTrimmed
+            ? rawIdTrimmed
+            : existing.id
+          : rawIdTrimmed.toUpperCase().startsWith("#YC-CUST-")
           ? rawIdTrimmed
-          : `#YC-CUST-${
-              rawIdTrimmed.replace(/^#?(YC-CUST-|YC-)?/i, "") ||
-              Math.floor(1000 + Math.random() * 9000)
-            }`
-        : rawIdTrimmed.startsWith("#YC-CUST-")
-        ? rawIdTrimmed
-        : generateCustOrderId();
+          : generateCustOrderId();
 
       setOrderId(cleanCustOrderId);
 
@@ -577,6 +577,7 @@ export default function AdminEditOrderPage() {
 
       const customerOrderPayload: Order = {
         id: cleanCustOrderId,
+        isCatalogProduct: false,
         title: title.trim(),
         price: Number(price) || 0,
         category,
@@ -603,7 +604,9 @@ export default function AdminEditOrderPage() {
 
       if (isExistingCustOrder && existing) {
         await updateOrder(existing.id, customerOrderPayload);
-        toast.success(`Order ${cleanCustOrderId} updated!`);
+        toast.success(
+          `Order ${cleanCustOrderId} updated (${orderStatus} • ${paymentStatus})!`
+        );
       } else {
         await addOrder(customerOrderPayload);
         toast.success(

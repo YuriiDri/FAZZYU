@@ -54,6 +54,7 @@ export type OrderProductItem = {
 
 export type Order = {
   id: string;
+  isCatalogProduct?: boolean;
   title: string;
   price: number;
   category: string;
@@ -484,6 +485,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
           return {
             id: `#YC-${p.product_id}`,
+            isCatalogProduct: true,
             title: p.product_name,
             price: Number(p.price ?? 0),
             category: catName,
@@ -535,7 +537,6 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
           unitPrice: Number(it.unit_price || 0),
         }));
 
-        // Collect materials from `order_item_material` (or fallback to `inquiry_material`)
         const matMap = new Map<number, OrderMaterialItem>();
         for (const oim of oimRows) {
           if (!oim.material) continue;
@@ -602,10 +603,6 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
           ? `${cust.first_name || ""} ${cust.last_name || ""}`.trim()
           : "";
 
-        const isCustomerOrder =
-          Boolean(row.order_id?.toUpperCase().startsWith("#YC-CUST-")) ||
-          Boolean(customerFullName);
-
         const { cleanNotes, paymentStatus } = parseOrderNotesMeta(row.notes);
         const resolvedPaymentStatus: "Unpaid" | "Paid" =
           row.status === "Delivered" || row.status === "Paid"
@@ -624,13 +621,14 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
         return {
           id: row.order_id,
+          isCatalogProduct: false,
           title:
             inq?.arrangement ||
             items[0]?.product?.product_name ||
             "Custom Creation",
           price: computedPrice,
           category: inferredCat,
-          status: mapDbStatusToUi(row.status, isCustomerOrder),
+          status: mapDbStatusToUi(row.status, true),
           paymentStatus: resolvedPaymentStatus,
           description: inq?.additional_instructions || "Custom client request.",
           definition: defParts.join(" | ") || "Standard specification",
@@ -842,8 +840,6 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     return inserted.customer_id;
   }
 
-  // Sync `order_item` (order_id, product_id, quantity, unit_price)
-  // and `order_item_material` (order_id, product_id, material_id)
   async function syncOrderItemsAndMaterials(
     targetOrderId: string,
     items: OrderProductItem[],
@@ -989,7 +985,6 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  // Full 3NF Custom Order Submission
   async function submitNormalizedCustomOrder(payload: CustomOrderSubmission) {
     const validOrderId = normalizeOrderId(payload.orderId);
     const customerId = await findOrCreateCustomer(
@@ -1076,10 +1071,10 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     await fetchAllNormalizedData();
   }
 
-  // Insert either a Catalog Product (`product` table) or a Customer Order (`orders` + `order_item` + `order_item_material`)
   async function addOrder(o: Order) {
     const isCatalogProduct =
-      !o.customer?.trim() && !o.id.trim().toUpperCase().startsWith("#YC-CUST-");
+      o.isCatalogProduct === true ||
+      (!o.customer?.trim() && !o.id.trim().toUpperCase().startsWith("#YC-CUST-"));
 
     if (isCatalogProduct) {
       const categoryId = await resolveCategoryId(o.category);
@@ -1178,8 +1173,17 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
   }
 
   async function updateOrder(id: string, patch: Partial<Order>) {
-    const catalogProductId = extractCatalogProductId(id);
-    if (catalogProductId !== null) {
+    const currentOrder = orders.find((o) => o.id === id);
+    const isCatalog = currentOrder
+      ? Boolean(currentOrder.isCatalogProduct)
+      : extractCatalogProductId(id) !== null;
+
+    if (isCatalog) {
+      const catalogProductId = extractCatalogProductId(id);
+      if (catalogProductId === null) {
+        throw new Error(`Invalid catalog product ID: ${id}`);
+      }
+
       const prodPatch: Record<string, any> = {};
       if (patch.title !== undefined) {
         prodPatch.product_name = patch.title.slice(0, 120);
@@ -1219,8 +1223,6 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       return;
     }
 
-    const currentOrder = orders.find((o) => o.id === id);
-
     const { data: existingRow, error: fetchErr } = await supabase
       .from("orders")
       .select("order_id, customer_id, inquiry_id, status, notes")
@@ -1228,12 +1230,15 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       .maybeSingle();
 
     if (fetchErr) throw fetchErr;
+    if (!existingRow) {
+      throw new Error(`Order ${id} was not found in the orders table.`);
+    }
 
-    const existingMeta = parseOrderNotesMeta(existingRow?.notes);
+    const existingMeta = parseOrderNotesMeta(existingRow.notes);
     const nextDbStatus =
       patch.status !== undefined
         ? mapUiStatusToDb(patch.status)
-        : existingRow?.status || "Pending";
+        : existingRow.status || "Pending";
 
     const nextPaymentStatus: "Unpaid" | "Paid" =
       patch.paymentStatus !== undefined
@@ -1297,7 +1302,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     }
 
     let resolvedCustomerId =
-      existingRow?.customer_id ?? currentOrder?.customerId ?? null;
+      existingRow.customer_id ?? currentOrder?.customerId ?? null;
     if (
       patch.customer !== undefined &&
       patch.customer.trim() &&
@@ -1365,7 +1370,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     }
 
     let targetInquiryId =
-      existingRow?.inquiry_id ?? currentOrder?.inquiryId ?? null;
+      existingRow.inquiry_id ?? currentOrder?.inquiryId ?? null;
 
     if (
       !targetInquiryId &&
@@ -1453,15 +1458,22 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
   }
 
   async function deleteOrder(id: string) {
-    const catalogProductId = extractCatalogProductId(id);
-    if (catalogProductId !== null) {
-      const { error } = await supabase
-        .from("product")
-        .delete()
-        .eq("product_id", catalogProductId);
-      if (error) throw error;
-      await fetchAllNormalizedData();
-      return;
+    const currentOrder = orders.find((o) => o.id === id);
+    const isCatalog = currentOrder
+      ? Boolean(currentOrder.isCatalogProduct)
+      : extractCatalogProductId(id) !== null;
+
+    if (isCatalog) {
+      const catalogProductId = extractCatalogProductId(id);
+      if (catalogProductId !== null) {
+        const { error } = await supabase
+          .from("product")
+          .delete()
+          .eq("product_id", catalogProductId);
+        if (error) throw error;
+        await fetchAllNormalizedData();
+        return;
+      }
     }
 
     const { data: row } = await supabase
