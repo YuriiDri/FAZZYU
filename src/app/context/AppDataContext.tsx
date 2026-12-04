@@ -1680,7 +1680,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     });
   }
 
-  // --- AI CHAT SESSION & MESSAGES ---
+
   async function createChatSession(): Promise<number | null> {
     const { data, error } = await supabase
       .from("chat_session")

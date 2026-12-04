@@ -10,6 +10,7 @@ import {
   Loader2,
   ExternalLink,
   Package,
+  Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAppData, supabase } from "@/app/context/AppDataContext";
@@ -57,6 +58,12 @@ export default function AdminInquiriesPage() {
   const [street, setStreet] = useState("");
   const [paymentMethod, setPaymentMethod] = useState<"GCash" | "COD">("GCash");
   const [isProcessing, setIsProcessing] = useState(false);
+
+  // Delete Confirmation Modal State
+  const [inquiryToDelete, setInquiryToDelete] = useState<InquiryRecord | null>(
+    null
+  );
+  const [isDeleting, setIsDeleting] = useState(false);
 
   async function loadInquiries() {
     setLoading(true);
@@ -262,6 +269,54 @@ export default function AdminInquiriesPage() {
     }
   }
 
+  async function handleConfirmDeleteInquiry() {
+    if (!inquiryToDelete) return;
+    const targetId = inquiryToDelete.inquiryId;
+
+    setIsDeleting(true);
+    try {
+      // 1. Detach foreign keys on linked orders & ai_design rows so delete cannot fail on FK checks
+      await supabase
+        .from("orders")
+        .update({ inquiry_id: null })
+        .eq("inquiry_id", targetId);
+
+      await supabase
+        .from("ai_design")
+        .update({ inquiry_id: null })
+        .eq("inquiry_id", targetId);
+
+      // 2. Delete dependent child records
+      await supabase
+        .from("inquiry_material")
+        .delete()
+        .eq("inquiry_id", targetId);
+
+      await supabase
+        .from("reference_image")
+        .delete()
+        .eq("inquiry_id", targetId);
+
+      // 3. Delete the inquiry record itself
+      const { error } = await supabase
+        .from("customization_inquiry")
+        .delete()
+        .eq("inquiry_id", targetId);
+
+      if (error) throw error;
+
+      setInquiries((prev) => prev.filter((i) => i.inquiryId !== targetId));
+      if (selected?.inquiryId === targetId) setSelected(null);
+      setInquiryToDelete(null);
+      toast.success(`Inquiry #INQ-${targetId} permanently deleted.`);
+    } catch (err: any) {
+      console.error("Failed to delete inquiry:", err);
+      toast.error(err?.message || "Failed to delete inquiry.");
+    } finally {
+      setIsDeleting(false);
+    }
+  }
+
   const filtered = inquiries.filter((inq) => {
     const q = search.toLowerCase();
     const matchesSearch =
@@ -338,7 +393,7 @@ export default function AdminInquiriesPage() {
 
       {/* Table */}
       <div className="bg-[#140e11] border border-white/15 rounded-[16px] overflow-hidden shadow-xl">
-        <div className="grid grid-cols-7 px-6 py-4 border-b border-white/10 text-xs font-medium text-white/50 uppercase tracking-wider">
+        <div className="grid grid-cols-8 px-6 py-4 border-b border-white/10 text-xs font-medium text-white/50 uppercase tracking-wider">
           <span>Inquiry ID</span>
           <span>Source</span>
           <span>Customer</span>
@@ -346,6 +401,7 @@ export default function AdminInquiriesPage() {
           <span>Est. / Final Price</span>
           <span>Linked Order</span>
           <span className="text-right">Status</span>
+          <span className="text-right">Actions</span>
         </div>
 
         {loading ? (
@@ -363,7 +419,7 @@ export default function AdminInquiriesPage() {
               <div
                 key={inq.inquiryId}
                 onClick={() => openInquiryModal(inq)}
-                className="grid grid-cols-7 px-6 py-4 items-center text-sm text-white/90 hover:bg-white/5 transition-colors cursor-pointer"
+                className="grid grid-cols-8 px-6 py-4 items-center text-sm text-white/90 hover:bg-white/5 transition-colors cursor-pointer"
               >
                 <span className="font-semibold text-[#ca498c]">
                   #INQ-{inq.inquiryId}
@@ -429,6 +485,19 @@ export default function AdminInquiriesPage() {
                   >
                     {inq.status}
                   </span>
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    title="Delete Inquiry"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setInquiryToDelete(inq);
+                    }}
+                    className="p-2 rounded-[8px] text-white/45 hover:text-red-400 hover:bg-red-500/10 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
                 </div>
               </div>
             ))}
@@ -593,15 +662,27 @@ export default function AdminInquiriesPage() {
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/10">
-              <button
-                type="button"
-                disabled={isProcessing || selected.status === "Cancelled"}
-                onClick={handleDeclineInquiry}
-                className="h-[46px] px-5 rounded-[10px] border border-red-500/40 text-sm text-red-400 hover:bg-red-500/10 cursor-pointer disabled:opacity-50 flex items-center gap-2"
-              >
-                <XCircle className="w-4 h-4" />
-                Decline Inquiry
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isProcessing}
+                  onClick={() => setInquiryToDelete(selected)}
+                  className="h-[46px] px-4 rounded-[10px] border border-red-500/40 text-sm text-red-400 hover:bg-red-500/15 cursor-pointer disabled:opacity-50 flex items-center gap-2"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  Delete Inquiry
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isProcessing || selected.status === "Cancelled"}
+                  onClick={handleDeclineInquiry}
+                  className="h-[46px] px-4 rounded-[10px] border border-white/20 text-sm text-white/75 hover:border-red-400/50 hover:text-red-300 cursor-pointer disabled:opacity-50 flex items-center gap-2"
+                >
+                  <XCircle className="w-4 h-4" />
+                  Decline
+                </button>
+              </div>
 
               <div className="flex items-center gap-3">
                 <button
@@ -628,6 +709,70 @@ export default function AdminInquiriesPage() {
                     : "Approve & Convert to Order"}
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Permanent Delete Confirmation Modal */}
+      {inquiryToDelete && (
+        <div
+          className="fixed inset-0 z-[60] bg-black/80 flex items-center justify-center p-4"
+          onClick={() => !isDeleting && setInquiryToDelete(null)}
+        >
+          <div
+            className="bg-[#140e11] border border-red-500/40 rounded-[16px] p-6 w-full max-w-[440px] flex flex-col gap-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <h3 className="font-['Crimson_Text',serif] text-[28px] text-white leading-tight">
+                Delete Inquiry #INQ-{inquiryToDelete.inquiryId}?
+              </h3>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => setInquiryToDelete(null)}
+                className="text-white/50 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-sm text-white/75 leading-relaxed">
+              This will permanently remove{" "}
+              <span className="font-semibold text-white">
+                {inquiryToDelete.customerName}
+              </span>
+              &apos;s inquiry (
+              <span className="text-white/90">
+                {inquiryToDelete.arrangement}
+              </span>
+              ) along with its attached materials and reference images from
+              Supabase. This action cannot be undone.
+            </p>
+
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => setInquiryToDelete(null)}
+                className="h-[42px] px-4 rounded-[10px] border border-white/25 text-sm text-white/80 hover:border-white/50 cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={handleConfirmDeleteInquiry}
+                className="h-[42px] px-5 rounded-[10px] bg-red-600 hover:bg-red-500 text-sm font-semibold text-white cursor-pointer disabled:opacity-50 flex items-center gap-2"
+              >
+                {isDeleting ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Trash2 className="w-4 h-4" />
+                )}
+                Delete Permanently
+              </button>
             </div>
           </div>
         </div>
