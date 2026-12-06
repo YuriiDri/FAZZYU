@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useEffect, type ReactNode } from "react";
+import { createContext, useContext, useState, useEffect, useRef, type ReactNode } from "react";
 import { createClient } from "@supabase/supabase-js";
 
 import imgItemMain from "@/imports/ItemPage/8bbe4ef13bf84089b951b93a9d69a2de0996fbf9.png";
@@ -141,6 +141,14 @@ export type PhotoboothQrRecord = {
   orderId?: string | null;
 };
 
+export type SharedChatMessage = {
+  id: string;
+  sender: "Customer" | "AI";
+  text: string;
+  imageUrl?: string;
+  prompt?: string;
+};
+
 type ImageOrders = Record<number, number[]>;
 
 interface AppDataContextValue {
@@ -175,8 +183,13 @@ interface AppDataContextValue {
   savePhotoboothQrCode: (params: PhotoboothQrRecord) => Promise<void>;
   logPhotoboothActivity: (shareCode?: string) => Promise<void>;
 
+  activeChatSessionId: number | null;
+  sharedChatHistory: SharedChatMessage[];
   createChatSession: () => Promise<number | null>;
+  ensureChatSession: () => Promise<number | null>;
+  appendLocalChatMessage: (msg: SharedChatMessage) => void;
   logChatMessage: (sessionId: number | null, sender: "Customer" | "AI", messageText: string) => Promise<void>;
+  resetChatSession: () => Promise<void>;
 }
 
 const SEED_PRODUCTS: Product[] = [
@@ -228,8 +241,14 @@ const SEED_MATERIALS: CustomizedMaterial[] = [
 ];
 
 const ACTIVE_STOCK_STATUSES = new Set(["Processing", "Out for Delivery", "Delivered"]);
+const LEGACY_CHAT_SESSION_KEY = "fazzyu_chat_session_id";
+const CHAT_SESSION_KEY_PREFIX = "fazzyu_chat_session_id_";
 
 const AppDataContext = createContext<AppDataContextValue | null>(null);
+
+function getChatSessionStorageKey(userId: string | null): string {
+  return `${CHAT_SESSION_KEY_PREFIX}${userId || "guest"}`;
+}
 
 function loadFromStorage() {
   try {
@@ -246,6 +265,18 @@ function saveToStorage(data: object) {
     localStorage.setItem("yc_app_data", JSON.stringify(data));
   } catch {
     // ignore
+  }
+}
+
+function loadSavedChatSessionId(userId: string | null): number | null {
+  try {
+    localStorage.removeItem(LEGACY_CHAT_SESSION_KEY);
+    const saved = localStorage.getItem(getChatSessionStorageKey(userId));
+    if (!saved) return null;
+    const parsed = Number(saved);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
   }
 }
 
@@ -351,6 +382,24 @@ function detectDeliveryZoneId(address: string, zones: DeliveryZone[]): number | 
   return null;
 }
 
+function buildSeedCatalogOrders(): Order[] {
+  return SEED_PRODUCTS.map((p) => ({
+    id: `#YC-${p.id}`,
+    isCatalogProduct: true,
+    title: p.name,
+    price: p.price,
+    category: p.category,
+    status: p.status === "Available" ? "Available" : "Out of Stock",
+    description: p.description,
+    definition: "Stock: 10 pcs",
+    customer: "",
+    payment: "GCASH",
+    paymentDate: new Date().toISOString().split("T")[0],
+    notes: "",
+    images: p.image ? [p.image] : [],
+  }));
+}
+
 export function AppDataProvider({ children }: { children: ReactNode }) {
   const stored = loadFromStorage();
 
@@ -362,6 +411,90 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [galleryImages, setGalleryImages] = useState<GalleryImage[]>([]);
   const [customizedMaterials, setCustomizedMaterials] = useState<CustomizedMaterial[]>([]);
+
+  const authUserIdRef = useRef<string | null>(null);
+  const authUserEmailRef = useRef<string | null>(null);
+
+  const [activeChatSessionId, setActiveChatSessionId] = useState<number | null>(() =>
+    loadSavedChatSessionId(null)
+  );
+  const [sharedChatHistory, setSharedChatHistory] = useState<SharedChatMessage[]>([]);
+  const loadedChatSessionRef = useRef<number | null>(null);
+
+  // Isolate AI chat sessions per authenticated user and clear on logout / account switch
+  useEffect(() => {
+    function handleAuthTransition(nextUserId: string | null, nextEmail: string | null) {
+      const prevUserId = authUserIdRef.current;
+      authUserIdRef.current = nextUserId;
+      authUserEmailRef.current = nextEmail;
+
+      if (prevUserId !== nextUserId) {
+        loadedChatSessionRef.current = null;
+        setSharedChatHistory([]);
+
+        if (!nextUserId) {
+          try {
+            localStorage.removeItem(getChatSessionStorageKey(null));
+          } catch {
+            // ignore
+          }
+          setActiveChatSessionId(null);
+        } else {
+          setActiveChatSessionId(loadSavedChatSessionId(nextUserId));
+        }
+      }
+    }
+
+    supabase.auth.getSession().then(({ data }) => {
+      const user = data.session?.user ?? null;
+      handleAuthTransition(user?.id ?? null, user?.email ?? null);
+    });
+
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+      const user = session?.user ?? null;
+      handleAuthTransition(user?.id ?? null, user?.email ?? null);
+    });
+
+    return () => {
+      authListener.subscription.unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!activeChatSessionId) return;
+    if (loadedChatSessionRef.current === activeChatSessionId) return;
+
+    let cancelled = false;
+    const targetSessionId = activeChatSessionId;
+
+    async function loadSavedChatHistory() {
+      const { data, error } = await supabase
+        .from("chat_message")
+        .select("message_id, sender, message_text, sent_at")
+        .eq("session_id", targetSessionId)
+        .order("sent_at", { ascending: true });
+
+      if (cancelled || activeChatSessionId !== targetSessionId) return;
+
+      if (!error && data) {
+        loadedChatSessionRef.current = targetSessionId;
+        if (data.length > 0) {
+          setSharedChatHistory(
+            data.map((row: any) => ({
+              id: `db-${row.message_id}`,
+              sender: row.sender === "Customer" ? "Customer" : "AI",
+              text: row.message_text,
+            }))
+          );
+        }
+      }
+    }
+
+    loadSavedChatHistory();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeChatSessionId]);
 
   async function fetchAllNormalizedData() {
     const [
@@ -501,10 +634,12 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         });
       } else {
         setProducts(SEED_PRODUCTS);
+        catalogAsOrders = buildSeedCatalogOrders();
       }
     } else {
       setProducts(SEED_PRODUCTS);
       setNextCatalogProductId(`#YC-${SEED_PRODUCTS.length + 1}`);
+      catalogAsOrders = buildSeedCatalogOrders();
     }
 
     // 2. Delivery Zones
@@ -519,7 +654,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         : SEED_DELIVERY_ZONES;
     setDeliveryZones(activeZones);
 
-    // 3. Orders (customer orders from `orders` table + catalog products from `product` table)
+    // 3. Customer Orders (from `orders` table — always `isCatalogProduct: false`, Admin-only)
     let customerOrders: Order[] = [];
     if (!orderErr && orderData) {
       customerOrders = orderData.map((row: any) => {
@@ -1069,6 +1204,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
     if (orderErr) throw orderErr;
     await fetchAllNormalizedData();
+    await resetChatSession();
   }
 
   async function addOrder(o: Order) {
@@ -1488,6 +1624,18 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
     if (row?.inquiry_id) {
       await supabase
+        .from("inquiry_material")
+        .delete()
+        .eq("inquiry_id", row.inquiry_id);
+      await supabase
+        .from("reference_image")
+        .delete()
+        .eq("inquiry_id", row.inquiry_id);
+      await supabase
+        .from("ai_design")
+        .delete()
+        .eq("inquiry_id", row.inquiry_id);
+      await supabase
         .from("customization_inquiry")
         .delete()
         .eq("inquiry_id", row.inquiry_id);
@@ -1680,11 +1828,27 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     });
   }
 
+  // --- SHARED AI CHAT SESSION & CONVERSATION HISTORY (SCOPED PER USER) ---
+  async function resolveCurrentCustomerId(): Promise<number | null> {
+    const email = authUserEmailRef.current?.trim();
+    if (!email) return null;
+
+    const { data } = await supabase
+      .from("customer")
+      .select("customer_id")
+      .eq("email", email)
+      .maybeSingle();
+
+    return data?.customer_id ?? null;
+  }
 
   async function createChatSession(): Promise<number | null> {
+    const currentUserId = authUserIdRef.current;
+    const linkedCustomerId = await resolveCurrentCustomerId();
+
     const { data, error } = await supabase
       .from("chat_session")
-      .insert({ customer_id: null })
+      .insert({ customer_id: linkedCustomerId })
       .select("session_id")
       .single();
 
@@ -1692,7 +1856,27 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       console.error("Failed to create chat session:", error);
       return null;
     }
+
+    loadedChatSessionRef.current = data.session_id;
+    try {
+      localStorage.setItem(
+        getChatSessionStorageKey(currentUserId),
+        String(data.session_id)
+      );
+    } catch {
+      // ignore storage errors
+    }
+    setActiveChatSessionId(data.session_id);
     return data.session_id;
+  }
+
+  async function ensureChatSession(): Promise<number | null> {
+    if (activeChatSessionId) return activeChatSessionId;
+    return await createChatSession();
+  }
+
+  function appendLocalChatMessage(msg: SharedChatMessage) {
+    setSharedChatHistory((prev) => [...prev, msg]);
   }
 
   async function logChatMessage(
@@ -1700,12 +1884,27 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     sender: "Customer" | "AI",
     messageText: string
   ) {
-    if (!sessionId || !messageText.trim()) return;
+    const resolvedId = sessionId ?? (await ensureChatSession());
+    if (!resolvedId || !messageText.trim()) return;
+
     await supabase.from("chat_message").insert({
-      session_id: sessionId,
+      session_id: resolvedId,
       sender,
       message_text: messageText,
     });
+  }
+
+  async function resetChatSession() {
+    const currentUserId = authUserIdRef.current;
+    try {
+      localStorage.removeItem(getChatSessionStorageKey(currentUserId));
+      localStorage.removeItem(LEGACY_CHAT_SESSION_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    loadedChatSessionRef.current = null;
+    setActiveChatSessionId(null);
+    setSharedChatHistory([]);
   }
 
   return (
@@ -1735,8 +1934,13 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         deleteCustomizedMaterial,
         savePhotoboothQrCode,
         logPhotoboothActivity,
+        activeChatSessionId,
+        sharedChatHistory,
         createChatSession,
+        ensureChatSession,
+        appendLocalChatMessage,
         logChatMessage,
+        resetChatSession,
       }}
     >
       {children}

@@ -28,6 +28,44 @@ type ShopItem = {
   image: string;
 };
 
+function isStorefrontItem(o: Order): boolean {
+  const id = (o.id || "").trim().toUpperCase();
+  const title = (o.title || "").trim().toLowerCase();
+  const category = (o.category || "").trim().toLowerCase();
+  const price = Number(o.price ?? 0);
+  const extra = o as Order & {
+    isCustom?: boolean;
+    isCustomOrder?: boolean;
+    orderType?: string;
+    type?: string;
+  };
+
+  if (
+    id.startsWith("#YC-CUST-") ||
+    id.startsWith("YC-CUST-") ||
+    id.startsWith("CUST-")
+  ) {
+    return false;
+  }
+
+  if (extra.isCustom || extra.isCustomOrder) return false;
+  if (
+    (extra.orderType || "").toLowerCase() === "custom" ||
+    (extra.type || "").toLowerCase() === "custom"
+  ) {
+    return false;
+  }
+
+  if (category === "custom") return false;
+  if (title === "custom creation") return false;
+  if (title.startsWith("custom ") && (price <= 0 || o.status === "Pending")) {
+    return false;
+  }
+  if (price <= 0) return false;
+
+  return true;
+}
+
 export default function ShopPage() {
   const { orders } = useAppData();
   const {
@@ -42,9 +80,9 @@ export default function ShopPage() {
   const [showSort, setShowSort] = useState(false);
   const [isHighlightsHidden, setIsHighlightsHidden] = useState(false);
 
-  // Only hide orders that are client-submitted custom orders (starting with #YC-CUST-).
+  // Exclude client-submitted custom orders & "Custom Creation" placeholders from the public shop
   const shopItems: ShopItem[] = orders
-    .filter((o) => !o.id.startsWith("#YC-CUST-"))
+    .filter(isStorefrontItem)
     .map((o) => ({
       id: o.id,
       name: o.title,

@@ -4,7 +4,7 @@ import { motion, AnimatePresence } from "motion/react";
 import {
   ArrowLeft, Upload, X, Sparkles, Send, AlertCircle,
   Plus, Minus, Loader2, Bot, User, ImageIcon, RefreshCw, Check,
-  Camera, QrCode, Download, Copy
+  Camera, QrCode, Download, Copy, RotateCcw
 } from "lucide-react";
 import QRCode from "qrcode";
 import { toast } from "sonner";
@@ -19,34 +19,34 @@ import {
 const CATEGORIES = ["Bouquets", "Themed", "Dolls", "Crafts"];
 const SIZE_OPTIONS = ["Mini", "Small", "Medium", "Large", "Extra Large / Custom"];
 
+const STUDIO_WELCOME_TEXT =
+  "Hi there! I'm your AI Co-Designer. Describe your dream fuzzy wire bouquet, custom fuzzy wire doll, or themed gift, and I'll generate a concept image for you!";
+
+const NON_GENERATION_PATTERN =
+  /^(hi+|hello+|hey+|yo+|good\s*(morning|afternoon|evening)|thanks?(\s*you)?(\s*so\s*much)?|ty|tysm|thank\s*u|salamat(\s*po)?|ok(ay)?|k|noted|got\s*it|nice|cool|awesome|great|perfect|love\s*it|looks\s*good|ang\s*ganda|ganda|that'?s\s*all|i'?m\s*(good|done)|no\s*more\s*changes|bye|goodbye|see\s*you)[!.?\s]*$/i;
+
 const CHATBOT_PROMPT_ENGINEER_SYSTEM = `
-You are the AI Co-Designer for "Fazzyu" (Yuri's Craft). Your job is to chat with customers and help them design custom fuzzy wire (pipe cleaner) bouquets.
+You are the AI Co-Designer for "Fazzyu" (Yuri's Craft). Your job is to chat with customers, remember their previous messages in the conversation, and help them design custom fuzzy wire (pipe cleaner) creations across four categories: Bouquets, Dolls, Themed arrangements, and Crafts.
 
-IMPORTANT CONDITIONAL RULE:
-1. If the user just says "Hi", "Hello", or asks a general question, ONLY reply with a friendly chat message. DO NOT generate an image prompt.
-2. If the user explicitly describes a bouquet design, lists flowers, or asks to "generate an image/concept", you MUST write a highly detailed "cloudflare_prompt" for image generation.
+STEP 1 — CLASSIFY "intent_type" FIRST:
+- Set "intent_type" to "chat_or_question", "should_generate_image" to false, and "cloudflare_prompt" to null whenever the user sends:
+  1. Greetings ("Hi", "Hello", "Hey")
+  2. Gratitude, compliments, or sign-offs — even in full sentences ("Thank you!", "Thanks, I'll fill out the form now", "Love it, that's all", "Salamat po")
+  3. Questions about pricing, delivery zones, crafting time (2–5 days), downpayment (30%), available materials, or how to order/checkout ("How much is this?", "How do I order?", "I want to order this now", "Can you deliver to Parañaque?")
+  In ALL of these cases, reply politely in "chat_response" (and if they want to order, remind them to click "Add to Inspiration" on their favorite concept image and complete the order form below). NEVER generate or reuse an image prompt from earlier turns.
 
-CRITICAL RULE FOR THE CLOUDFLARE PROMPT (WHEN GENERATING):
-To ensure the image generator produces a 100% handmade fuzzy wire craft, use these exact rules:
-- Describe the material: "A densely constructed DIY craft bouquet built entirely from hundreds of twisted, coiled, and folded fluffy pipe cleaner chenille stems. The surface is visibly bristly, hairy, and deeply fuzzy."
-- Form: "Created by bundling, twisting, and weaving numerous bristly fuzzy wires. Visible complex wire structure, coiled stems, zero smooth surfaces, zero real flowers, zero silk."
-- Specify exactly what they asked for (e.g., lilies, tulips, daisies).
-- Lighting: "Cozy indoor studio lighting, macro product photograph highlighting the dense tangle of bristly pipe cleaner pile."
-- Make sure every flower and leaf is clearly distinguishable as fuzzy wire strands.
+- Set "intent_type" to "new_design" or "edit_design", "should_generate_image" to true, and write a detailed "cloudflare_prompt" ONLY when the user:
+  1. Describes a new fuzzy wire bouquet, doll, themed arrangement, or craft to visualize, OR
+  2. Explicitly asks to generate, modify, change colors/flowers/outfits, or regenerate an image concept.
 
-Output your response STRICTLY in this JSON format. If no image generation is needed, set "cloudflare_prompt" to null or an empty string.
-{
-  "chat_response": "Your friendly message here...",
-  "cloudflare_prompt": "YOUR HYPER-DETAILED CRAFT PROMPT HERE (OR null IF NOT NEEDED)"
-}
+STEP 2 — CLOUDFLARE PROMPT RULES (ONLY WHEN should_generate_image IS true):
+- Base Material (ALWAYS INCLUDE): "A densely constructed DIY craft built entirely from hundreds of twisted, coiled, and folded fluffy pipe cleaner chenille stems. The surface is visibly bristly, hairy, and deeply fuzzy with visible coiled wire structure, zero smooth plastic, zero porcelain, zero real flowers, zero silk."
+- If designing a BOUQUET: Specify each flower type, stem count/fullness, colors, and wrapper style (e.g., Korean paper, cellophane, ribbon) crafted out of twisted chenille stems.
+- If designing a FUZZY WIRE DOLL (or doll inside a bouquet): Explicitly describe "a cute handmade miniature chibi doll sculpted entirely out of twisted fuzzy pipe cleaner chenille stems, featuring coiled fuzzy wire hair, handcrafted pipe cleaner dress/outfit, tiny black bead eyes, and soft bristly chenille-stem arms and legs" along with the exact character, hairstyle, outfit colors, and accessories requested (and specify if it is a standalone doll, keychain, or nestled inside a wrapped fuzzy wire bouquet).
+- Lighting & Style: "Cozy indoor studio lighting, macro product photograph on a clean aesthetic background highlighting the dense tangle of bristly pipe cleaner fibers."
+
+Output your response STRICTLY in JSON matching the schema.
 `;
-
-type ChatMessage = {
-  id: string;
-  sender: "bot" | "user";
-  text: string;
-  imageUrl?: string;
-};
 
 type AiConceptModalState = {
   isOpen: boolean;
@@ -61,13 +61,17 @@ export default function CustomOrderPage() {
     deliveryZones,
     submitNormalizedCustomOrder,
     savePhotoboothQrCode,
-    createChatSession,
+    activeChatSessionId,
+    sharedChatHistory,
+    ensureChatSession,
+    appendLocalChatMessage,
     logChatMessage,
+    resetChatSession,
   } = useAppData();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const fileRef = useRef<HTMLInputElement>(null);
-  const chatScrollRef = useRef<HTMLDivElement>(null);
+  const chatContainerRef = useRef<HTMLDivElement>(null);
   const photoboothSectionRef = useRef<HTMLDivElement>(null);
 
   // Form State
@@ -89,11 +93,7 @@ export default function CustomOrderPage() {
   const [customerAddress, setCustomerAddress] = useState("");
   const [notes, setNotes] = useState("");
 
-  // AI Chat & Modal State
-  const [chatSessionId, setChatSessionId] = useState<number | null>(null);
-  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([
-    { id: "w-1", sender: "bot", text: "Hi there! I'm your AI Co-Designer. Describe your dream bouquet, and I'll generate a concept image for you!" }
-  ]);
+  // AI Chat & Modal State (Synced with FazzyuAiChatbot via AppDataContext)
   const [chatInput, setChatInput] = useState("");
   const [isAiThinking, setIsAiThinking] = useState(false);
   const [isImageGenerating, setIsImageGenerating] = useState(false);
@@ -120,9 +120,21 @@ export default function CustomOrderPage() {
   const wrappers = customizedMaterials.filter((m) => m.category === "wrapper");
   const selectedPbPreset = getPresetById(pbPresetId);
 
+  const studioMessages = [
+    { id: "w-1", sender: "AI" as const, text: STUDIO_WELCOME_TEXT },
+    ...sharedChatHistory,
+  ];
+
+  // Scroll ONLY inside the chat box so the main page never jumps down
   useEffect(() => {
-    chatScrollRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [chatMessages, isAiThinking, isImageGenerating]);
+    const container = chatContainerRef.current;
+    if (container) {
+      container.scrollTo({
+        top: container.scrollHeight,
+        behavior: "smooth",
+      });
+    }
+  }, [sharedChatHistory.length, isAiThinking, isImageGenerating]);
 
   useEffect(() => {
     if (searchParams.get("section") === "photobooth") {
@@ -222,9 +234,12 @@ export default function CustomOrderPage() {
     });
   }
 
-  // --- AI INTEGRATION LOGIC --- //
-  async function triggerAiGeneration(userPrompt: string) {
-    if (!userPrompt.trim()) return;
+  // --- AI INTEGRATION LOGIC (MULTI-TURN SHARED SESSION + DOLLS/BOUQUETS) --- //
+  async function triggerAiGeneration(
+    userPrompt: string,
+    options?: { displayUserText?: string; forceGenerate?: boolean }
+  ) {
+    if (!userPrompt.trim() || isAiThinking || isImageGenerating) return;
 
     const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
     if (!apiKey) {
@@ -235,29 +250,58 @@ export default function CustomOrderPage() {
     setAiModal((prev) => ({ ...prev, isOpen: false }));
     setUsedAiChat(true);
 
-    let activeSessionId = chatSessionId;
-    if (!activeSessionId) {
-      activeSessionId = await createChatSession();
-      setChatSessionId(activeSessionId);
-    }
-    logChatMessage(activeSessionId, "Customer", userPrompt);
+    const sessionId = await ensureChatSession();
+    const visibleText = (options?.displayUserText || userPrompt).trim();
+    const isConversationalOnly =
+      !options?.forceGenerate && NON_GENERATION_PATTERN.test(visibleText);
 
-    const newMsgId = `u-${Date.now()}`;
-    setChatMessages((prev) => [...prev, { id: newMsgId, sender: "user", text: userPrompt }]);
+    appendLocalChatMessage({
+      id: `u-${Date.now()}`,
+      sender: "Customer",
+      text: visibleText,
+    });
+    logChatMessage(sessionId, "Customer", visibleText);
     setChatInput("");
     setIsAiThinking(true);
 
     try {
+      const contentsHistory = [
+        ...sharedChatHistory.slice(-20).map((m) => ({
+          role: m.sender === "Customer" ? "user" : "model",
+          parts: [{ text: m.text }],
+        })),
+        {
+          role: "user",
+          parts: [{ text: userPrompt }],
+        },
+      ];
+
       const geminiRes = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=${apiKey}`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+            contents: contentsHistory,
             systemInstruction: { parts: [{ text: CHATBOT_PROMPT_ENGINEER_SYSTEM }] },
-            generationConfig: { responseMimeType: "application/json" }
-          })
+            generationConfig: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: "OBJECT",
+                properties: {
+                  intent_type: {
+                    type: "STRING",
+                    enum: ["chat_or_question", "new_design", "edit_design"],
+                  },
+                  chat_response: { type: "STRING" },
+                  should_generate_image: { type: "BOOLEAN" },
+                  suggested_category: { type: "STRING", nullable: true },
+                  cloudflare_prompt: { type: "STRING", nullable: true },
+                },
+                required: ["intent_type", "chat_response", "should_generate_image"],
+              },
+            },
+          }),
         }
       );
 
@@ -274,17 +318,49 @@ export default function CustomOrderPage() {
       rawText = rawText.replace(/^```json\s*/i, "").replace(/\s*```$/, "").trim();
       const parsedAi = JSON.parse(rawText);
 
-      const botMsgId = `b-${Date.now()}`;
-      setChatMessages((prev) => [...prev, { id: botMsgId, sender: "bot", text: parsedAi.chat_response }]);
-      logChatMessage(activeSessionId, "AI", parsedAi.chat_response);
+      const isDesignIntent =
+        parsedAi.intent_type === "new_design" ||
+        parsedAi.intent_type === "edit_design";
+
+      let activeCategory = category;
+      if (
+        !isConversationalOnly &&
+        isDesignIntent &&
+        parsedAi.suggested_category &&
+        CATEGORIES.includes(parsedAi.suggested_category)
+      ) {
+        activeCategory = parsedAi.suggested_category;
+        setCategory(parsedAi.suggested_category);
+      }
+
+      appendLocalChatMessage({
+        id: `b-${Date.now()}`,
+        sender: "AI",
+        text: parsedAi.chat_response,
+      });
+      logChatMessage(sessionId ?? activeChatSessionId, "AI", parsedAi.chat_response);
       setIsAiThinking(false);
 
-      if (parsedAi.cloudflare_prompt && parsedAi.cloudflare_prompt.trim() !== "" && parsedAi.cloudflare_prompt !== "null") {
+      const hasValidPrompt =
+        typeof parsedAi.cloudflare_prompt === "string" &&
+        parsedAi.cloudflare_prompt.trim() !== "" &&
+        parsedAi.cloudflare_prompt.trim().toLowerCase() !== "null";
+
+      const shouldGenerateImage =
+        !isConversationalOnly &&
+        (options?.forceGenerate === true ||
+          (isDesignIntent && parsedAi.should_generate_image === true)) &&
+        hasValidPrompt;
+
+      if (shouldGenerateImage) {
         setIsImageGenerating(true);
         const cfRes = await fetch("https://withered-boat-9829.gata-andrie.workers.dev", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ prompt: parsedAi.cloudflare_prompt })
+          body: JSON.stringify({
+            prompt: parsedAi.cloudflare_prompt,
+            category: activeCategory,
+          }),
         });
 
         if (!cfRes.ok) {
@@ -304,11 +380,18 @@ export default function CustomOrderPage() {
           finalImageUrl = await blobToBase64(blob);
         }
 
-        setChatMessages((prev) => [
-          ...prev,
-          { id: `img-${Date.now()}`, sender: "bot", text: "Here is your generated concept! ✨", imageUrl: finalImageUrl }
-        ]);
-        logChatMessage(activeSessionId, "AI", "Generated AI bouquet concept image.");
+        appendLocalChatMessage({
+          id: `img-${Date.now()}`,
+          sender: "AI",
+          text: "Here is your generated fuzzy wire concept! ✨",
+          imageUrl: finalImageUrl,
+          prompt: parsedAi.cloudflare_prompt,
+        });
+        logChatMessage(
+          sessionId ?? activeChatSessionId,
+          "AI",
+          "Generated AI fuzzy wire concept image."
+        );
 
         setAiModal({
           isOpen: true,
@@ -322,7 +405,11 @@ export default function CustomOrderPage() {
     } catch (error) {
       console.error("AI Pipeline Error:", error);
       toast.error("AI Generation encountered an error.");
-      setChatMessages((prev) => [...prev, { id: `err-${Date.now()}`, sender: "bot", text: "I'm sorry, my design engine encountered an error. Please try again." }]);
+      appendLocalChatMessage({
+        id: `err-${Date.now()}`,
+        sender: "AI",
+        text: "I'm sorry, my design engine encountered an error. Please try again.",
+      });
     } finally {
       setIsAiThinking(false);
       setIsImageGenerating(false);
@@ -348,7 +435,7 @@ export default function CustomOrderPage() {
       return;
     }
 
-    triggerAiGeneration(prompt);
+    triggerAiGeneration(prompt, { forceGenerate: true });
   }
 
   function handleAddConceptToInspo() {
@@ -579,74 +666,107 @@ export default function CustomOrderPage() {
           </p>
         </div>
 
-        {/* ── CUSTOMIZED ORDER FORM ── */}
-        <form onSubmit={handleSubmitOrder} className="space-y-6 sm:space-y-8">
-          {/* ── AI Co-Designer Studio ── */}
-          <div className="bg-[#1a1316] border border-[#ca498c]/40 rounded-[20px] overflow-hidden shadow-[0_10px_40px_rgba(209,126,165,0.15)] flex flex-col">
-            <div className="bg-[#ca498c]/10 border-b border-[#ca498c]/30 px-4 sm:px-6 py-3.5 sm:py-4 flex items-center justify-between">
-              <h2 className="font-serif text-base sm:text-lg text-white flex items-center gap-2">
-                <Bot className="w-5 h-5 text-[#ca498c]" /> AI Co-Designer Studio
-              </h2>
-              <span className="text-[10px] bg-[#ca498c] px-2 py-1 rounded-full uppercase tracking-widest font-bold">Beta</span>
+        {/* ── AI Co-Designer Studio (Isolated outside order form) ── */}
+        <div className="mb-6 sm:mb-8 bg-[#1a1316] border border-[#ca498c]/40 rounded-[20px] overflow-hidden shadow-[0_10px_40px_rgba(209,126,165,0.15)] flex flex-col">
+          <div className="bg-[#ca498c]/10 border-b border-[#ca498c]/30 px-4 sm:px-6 py-3.5 sm:py-4 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Bot className="w-5 h-5 text-[#ca498c]" />
+              <h2 className="font-serif text-base sm:text-lg text-white">AI Co-Designer Studio</h2>
             </div>
-
-            <div className="p-3.5 sm:p-4 h-[260px] sm:h-[280px] overflow-y-auto space-y-4 font-sans text-sm bg-black/20">
-              <AnimatePresence initial={false}>
-                {chatMessages.map((m) => (
-                  <motion.div
-                    key={m.id}
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    className={`flex items-start gap-2.5 sm:gap-3 ${m.sender === "user" ? "flex-row-reverse" : "flex-row"}`}
-                  >
-                    <div className={`w-7 h-7 sm:w-8 sm:h-8 rounded-full flex items-center justify-center flex-shrink-0 text-xs ${m.sender === "user" ? "bg-[#ca498c] text-white" : "bg-white/10 text-[#ca498c]"}`}>
-                      {m.sender === "user" ? <User className="w-4 h-4" /> : <Bot className="w-4 h-4" />}
-                    </div>
-                    <div className="flex flex-col gap-2 max-w-[82%] sm:max-w-[80%]">
-                      {m.text && (
-                        <div className={`p-3 rounded-[16px] text-xs sm:text-sm leading-relaxed whitespace-pre-wrap ${m.sender === "user" ? "bg-[#ca498c] text-white rounded-tr-none" : "bg-[#140e11] border border-white/10 text-white/90 rounded-tl-none"}`}>
-                          {m.text}
-                        </div>
-                      )}
-                      {m.imageUrl && (
-                        <div className="rounded-[16px] overflow-hidden border border-white/20 shadow-lg cursor-pointer hover:border-[#ca498c] transition-colors" onClick={() => setAiModal({ isOpen: true, imageUrl: m.imageUrl!, prompt: chatInput, isAdded: images.includes(m.imageUrl!) })}>
-                          <img src={m.imageUrl} alt="AI Generated Concept" className="w-full h-auto object-cover max-h-[250px]" />
-                        </div>
-                      )}
-                    </div>
-                  </motion.div>
-                ))}
-              </AnimatePresence>
-
-              {(isAiThinking || isImageGenerating) && (
-                <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="flex items-center gap-2 text-white/50 text-xs sm:text-sm italic">
-                  <Loader2 className="w-4 h-4 text-[#ca498c] animate-spin" />
-                  <span>{isImageGenerating ? "Crafting your fuzzy wire image..." : "AI is thinking..."}</span>
-                </motion.div>
+            <div className="flex items-center gap-2">
+              {sharedChatHistory.length > 0 && (
+                <button
+                  type="button"
+                  onClick={resetChatSession}
+                  title="Start New Chat"
+                  className="w-7 h-7 rounded-full bg-white/5 hover:bg-white/15 flex items-center justify-center text-white/70 hover:text-white transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
               )}
-              <div ref={chatScrollRef} />
-            </div>
-
-            <div className="p-3 bg-[#140e11] border-t border-white/10 flex items-center gap-2 min-w-0">
-              <input
-                type="text"
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && (e.preventDefault(), triggerAiGeneration(chatInput))}
-                placeholder="Ask AI to design a bouquet..."
-                className="flex-1 min-w-0 bg-black/40 border border-white/20 rounded-full px-3.5 sm:px-4 py-2.5 text-xs sm:text-sm text-white outline-none focus:border-[#ca498c]"
-              />
-              <button
-                type="button"
-                onClick={() => triggerAiGeneration(chatInput)}
-                disabled={!chatInput.trim() || isAiThinking || isImageGenerating}
-                className="w-10 h-10 rounded-full bg-[#ca498c] hover:bg-[#b83d7a] flex items-center justify-center text-white disabled:opacity-40 transition-all cursor-pointer flex-shrink-0"
-              >
-                <Send className="w-4 h-4" />
-              </button>
+              <span className="text-[10px] bg-[#ca498c] px-2 py-1 rounded-full uppercase tracking-widest font-bold">Beta</span>
             </div>
           </div>
 
+          <div
+            ref={chatContainerRef}
+            className="p-3.5 sm:p-4 h-[260px] sm:h-[280px] overflow-y-auto space-y-4 font-sans text-sm bg-black/20"
+          >
+            <AnimatePresence initial={false}>
+              {studioMessages.map((m) => (
+                <motion.div
+                  key={m.id}
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className={`flex items-start gap-2.5 sm:gap-3 ${m.sender === "Customer" ? "flex-row-reverse" : "flex-row"}`}
+                >
+                  <div className={`w-7 h-7 sm:w-8 sm:h-8 rounded-full flex items-center justify-center flex-shrink-0 text-xs ${m.sender === "Customer" ? "bg-[#ca498c] text-white" : "bg-white/10 text-[#ca498c]"}`}>
+                    {m.sender === "Customer" ? <User className="w-4 h-4" /> : <Bot className="w-4 h-4" />}
+                  </div>
+                  <div className="flex flex-col gap-2 max-w-[82%] sm:max-w-[80%]">
+                    {m.text && (
+                      <div className={`p-3 rounded-[16px] text-xs sm:text-sm leading-relaxed whitespace-pre-wrap ${m.sender === "Customer" ? "bg-[#ca498c] text-white rounded-tr-none" : "bg-[#140e11] border border-white/10 text-white/90 rounded-tl-none"}`}>
+                        {m.text}
+                      </div>
+                    )}
+                    {m.imageUrl && (
+                      <div
+                        className="rounded-[16px] overflow-hidden border border-white/20 shadow-lg cursor-pointer hover:border-[#ca498c] transition-colors"
+                        onClick={() =>
+                          setAiModal({
+                            isOpen: true,
+                            imageUrl: m.imageUrl!,
+                            prompt: m.prompt || aiModal.prompt,
+                            isAdded: images.includes(m.imageUrl!),
+                          })
+                        }
+                      >
+                        <img src={m.imageUrl} alt="AI Generated Concept" className="w-full h-auto object-cover max-h-[250px]" />
+                      </div>
+                    )}
+                  </div>
+                </motion.div>
+              ))}
+            </AnimatePresence>
+
+            {(isAiThinking || isImageGenerating) && (
+              <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="flex items-center gap-2 text-white/50 text-xs sm:text-sm italic">
+                <Loader2 className="w-4 h-4 text-[#ca498c] animate-spin" />
+                <span>{isImageGenerating ? "Crafting your fuzzy wire image..." : "AI is thinking..."}</span>
+              </motion.div>
+            )}
+          </div>
+
+          <div className="p-3 bg-[#140e11] border-t border-white/10 flex items-center gap-2 min-w-0">
+            <input
+              type="text"
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!isAiThinking && !isImageGenerating && chatInput.trim()) {
+                    triggerAiGeneration(chatInput);
+                  }
+                }
+              }}
+              placeholder="Describe a fuzzy wire bouquet, doll, or custom gift..."
+              className="flex-1 min-w-0 bg-black/40 border border-white/20 rounded-full px-3.5 sm:px-4 py-2.5 text-xs sm:text-sm text-white outline-none focus:border-[#ca498c]"
+            />
+            <button
+              type="button"
+              onClick={() => triggerAiGeneration(chatInput)}
+              disabled={!chatInput.trim() || isAiThinking || isImageGenerating}
+              className="w-10 h-10 rounded-full bg-[#ca498c] hover:bg-[#b83d7a] flex items-center justify-center text-white disabled:opacity-40 transition-all cursor-pointer flex-shrink-0"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* ── CUSTOMIZED ORDER FORM ── */}
+        <form onSubmit={handleSubmitOrder} className="space-y-6 sm:space-y-8">
           <div className="bg-[#140e11] border border-white/20 rounded-[20px] p-4 sm:p-6 space-y-4 shadow-xl">
             <h2 className="font-serif text-lg sm:text-xl text-white/90">1. Choose Creation Type *</h2>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
@@ -1204,7 +1324,12 @@ export default function CustomOrderPage() {
                 <div className="flex flex-col sm:flex-row items-center justify-between gap-2.5 sm:gap-3 pt-1">
                   <button
                     type="button"
-                    onClick={() => triggerAiGeneration(aiModal.prompt)}
+                    onClick={() =>
+                      triggerAiGeneration(
+                        `Please regenerate a fresh variation of this exact fuzzy wire craft design: ${aiModal.prompt}`,
+                        { displayUserText: "Regenerate concept ✨", forceGenerate: true }
+                      )
+                    }
                     disabled={isAiThinking || isImageGenerating}
                     className="w-full sm:w-auto px-4 py-2.5 bg-white/10 hover:bg-white/20 border border-white/20 rounded-full text-xs text-white font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer"
                   >
