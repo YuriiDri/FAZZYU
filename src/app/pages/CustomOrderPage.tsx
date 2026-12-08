@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { motion, AnimatePresence } from "motion/react";
 import {
@@ -18,9 +18,10 @@ import {
 
 const CATEGORIES = ["Bouquets", "Themed", "Dolls", "Crafts"];
 const SIZE_OPTIONS = ["Mini", "Small", "Medium", "Large", "Extra Large / Custom"];
+const DAILY_IMAGE_GENERATION_LIMIT = 10;
 
 const STUDIO_WELCOME_TEXT =
-  "Hi there! I'm your AI Co-Designer. Describe your dream fuzzy wire bouquet, custom fuzzy wire doll, or themed gift, and I'll generate a concept image for you!";
+  "Hi there! I'm your AI Co-Designer. Describe your dream fuzzy wire bouquet, custom fuzzy wire doll, or themed gift, and I'll generate a concept image for you! (Up to 10 concept generations per day per account.)";
 
 const NON_GENERATION_PATTERN =
   /^(hi+|hello+|hey+|yo+|good\s*(morning|afternoon|evening)|thanks?(\s*you)?(\s*so\s*much)?|ty|tysm|thank\s*u|salamat(\s*po)?|ok(ay)?|k|noted|got\s*it|nice|cool|awesome|great|perfect|love\s*it|looks\s*good|ang\s*ganda|ganda|that'?s\s*all|i'?m\s*(good|done)|no\s*more\s*changes|bye|goodbye|see\s*you)[!.?\s]*$/i;
@@ -48,12 +49,73 @@ STEP 2 — CLOUDFLARE PROMPT RULES (ONLY WHEN should_generate_image IS true):
 Output your response STRICTLY in JSON matching the schema.
 `;
 
+type StudioMessage = {
+  id: string;
+  sender: "Customer" | "AI";
+  text: string;
+  imageUrl?: string;
+  prompt?: string;
+};
+
 type AiConceptModalState = {
   isOpen: boolean;
   imageUrl: string | null;
   prompt: string;
   isAdded: boolean;
 };
+
+function getTodayDateKey(): string {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function getQuotaStorageKey(accountId: string): string {
+  return `fazzyu_custom_img_quota_${accountId}_${getTodayDateKey()}`;
+}
+
+function readDailyUsageCount(accountId: string): number {
+  try {
+    const raw = localStorage.getItem(getQuotaStorageKey(accountId));
+    const parsed = Number(raw || "0");
+    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function fetchGeminiWithRetry(
+  apiKey: string,
+  payload: Record<string, unknown>,
+  maxRetries = 3
+): Promise<Response> {
+  let delay = 1000;
+  let lastResponse: Response | null = null;
+
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    lastResponse = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=${apiKey}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    );
+
+    if (lastResponse.status !== 503 && lastResponse.status !== 429) {
+      return lastResponse;
+    }
+
+    if (attempt < maxRetries) {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      delay *= 2;
+    }
+  }
+
+  return lastResponse!;
+}
 
 export default function CustomOrderPage() {
   const {
@@ -62,17 +124,82 @@ export default function CustomOrderPage() {
     submitNormalizedCustomOrder,
     savePhotoboothQrCode,
     activeChatSessionId,
-    sharedChatHistory,
     ensureChatSession,
-    appendLocalChatMessage,
     logChatMessage,
-    resetChatSession,
   } = useAppData();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const fileRef = useRef<HTMLInputElement>(null);
   const chatContainerRef = useRef<HTMLDivElement>(null);
   const photoboothSectionRef = useRef<HTMLDivElement>(null);
+
+  // Per-account daily AI image generation quota state (10/day/account)
+  const [accountId, setAccountId] = useState<string>("guest");
+  const [dailyGenerationsUsed, setDailyGenerationsUsed] = useState<number>(() =>
+    readDailyUsageCount("guest")
+  );
+
+  const remainingGenerations = Math.max(
+    0,
+    DAILY_IMAGE_GENERATION_LIMIT - dailyGenerationsUsed
+  );
+
+  // Resolve current Supabase account & listen for login/logout switches
+  useEffect(() => {
+    let isMounted = true;
+
+    async function syncAccountQuota() {
+      try {
+        const { data } = await supabase.auth.getUser();
+        const resolvedId =
+          data?.user?.id ||
+          data?.user?.email ||
+          localStorage.getItem("fazzyu_user_id") ||
+          "guest";
+
+        if (!isMounted) return;
+        setAccountId(resolvedId);
+        setDailyGenerationsUsed(readDailyUsageCount(resolvedId));
+      } catch {
+        if (!isMounted) return;
+        const fallbackId = localStorage.getItem("fazzyu_user_id") || "guest";
+        setAccountId(fallbackId);
+        setDailyGenerationsUsed(readDailyUsageCount(fallbackId));
+      }
+    }
+
+    syncAccountQuota();
+
+    const { data: authListener } = supabase.auth.onAuthStateChange(
+      (_event, session) => {
+        const nextId =
+          session?.user?.id ||
+          session?.user?.email ||
+          localStorage.getItem("fazzyu_user_id") ||
+          "guest";
+        setAccountId(nextId);
+        setDailyGenerationsUsed(readDailyUsageCount(nextId));
+      }
+    );
+
+    return () => {
+      isMounted = false;
+      authListener?.subscription?.unsubscribe();
+    };
+  }, []);
+
+  const updateDailyUsage = useCallback(
+    (nextCount: number) => {
+      const clamped = Math.max(0, nextCount);
+      try {
+        localStorage.setItem(getQuotaStorageKey(accountId), String(clamped));
+      } catch {
+        // Ignore storage quota errors
+      }
+      setDailyGenerationsUsed(clamped);
+    },
+    [accountId]
+  );
 
   // Form State
   const [category, setCategory] = useState("Bouquets");
@@ -93,7 +220,10 @@ export default function CustomOrderPage() {
   const [customerAddress, setCustomerAddress] = useState("");
   const [notes, setNotes] = useState("");
 
-  // AI Chat & Modal State (Synced with FazzyuAiChatbot via AppDataContext)
+  // Independent AI Co-Designer Studio Chat State (Separate from Homepage Chatbot)
+  const [studioMessages, setStudioMessages] = useState<StudioMessage[]>([
+    { id: "w-1", sender: "AI", text: STUDIO_WELCOME_TEXT },
+  ]);
   const [chatInput, setChatInput] = useState("");
   const [isAiThinking, setIsAiThinking] = useState(false);
   const [isImageGenerating, setIsImageGenerating] = useState(false);
@@ -120,10 +250,13 @@ export default function CustomOrderPage() {
   const wrappers = customizedMaterials.filter((m) => m.category === "wrapper");
   const selectedPbPreset = getPresetById(pbPresetId);
 
-  const studioMessages = [
-    { id: "w-1", sender: "AI" as const, text: STUDIO_WELCOME_TEXT },
-    ...sharedChatHistory,
-  ];
+  function appendStudioMessage(msg: StudioMessage) {
+    setStudioMessages((prev) => [...prev, msg]);
+  }
+
+  function handleResetStudioChat() {
+    setStudioMessages([{ id: "w-1", sender: "AI", text: STUDIO_WELCOME_TEXT }]);
+  }
 
   // Scroll ONLY inside the chat box so the main page never jumps down
   useEffect(() => {
@@ -134,7 +267,7 @@ export default function CustomOrderPage() {
         behavior: "smooth",
       });
     }
-  }, [sharedChatHistory.length, isAiThinking, isImageGenerating]);
+  }, [studioMessages.length, isAiThinking, isImageGenerating]);
 
   useEffect(() => {
     if (searchParams.get("section") === "photobooth") {
@@ -234,12 +367,29 @@ export default function CustomOrderPage() {
     });
   }
 
-  // --- AI INTEGRATION LOGIC (MULTI-TURN SHARED SESSION + DOLLS/BOUQUETS) --- //
+  // --- AI INTEGRATION LOGIC (ISOLATED STUDIO CHAT + 10/DAY/ACCOUNT LIMIT + 503 RETRY) --- //
   async function triggerAiGeneration(
     userPrompt: string,
     options?: { displayUserText?: string; forceGenerate?: boolean }
   ) {
     if (!userPrompt.trim() || isAiThinking || isImageGenerating) return;
+
+    // If explicitly triggering image generation (Form-to-AI or Regenerate), check daily quota upfront
+    if (options?.forceGenerate) {
+      const latestCount = readDailyUsageCount(accountId);
+      setDailyGenerationsUsed(latestCount);
+      if (latestCount >= DAILY_IMAGE_GENERATION_LIMIT) {
+        toast.error(
+          `Daily limit reached (${DAILY_IMAGE_GENERATION_LIMIT}/${DAILY_IMAGE_GENERATION_LIMIT} generations used today).`
+        );
+        appendStudioMessage({
+          id: `limit-${Date.now()}`,
+          sender: "AI",
+          text: `You've reached your daily limit of ${DAILY_IMAGE_GENERATION_LIMIT} AI image generations for this account today. You can still upload your own inspiration photos or complete the custom order form below, and your 10 daily generations will reset tomorrow! 🌸`,
+        });
+        return;
+      }
+    }
 
     const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
     if (!apiKey) {
@@ -255,7 +405,9 @@ export default function CustomOrderPage() {
     const isConversationalOnly =
       !options?.forceGenerate && NON_GENERATION_PATTERN.test(visibleText);
 
-    appendLocalChatMessage({
+    const priorTurns = studioMessages.filter((m) => m.id !== "w-1");
+
+    appendStudioMessage({
       id: `u-${Date.now()}`,
       sender: "Customer",
       text: visibleText,
@@ -264,9 +416,11 @@ export default function CustomOrderPage() {
     setChatInput("");
     setIsAiThinking(true);
 
+    let reservedQuotaSlot = false;
+
     try {
       const contentsHistory = [
-        ...sharedChatHistory.slice(-20).map((m) => ({
+        ...priorTurns.slice(-20).map((m) => ({
           role: m.sender === "Customer" ? "user" : "model",
           parts: [{ text: m.text }],
         })),
@@ -276,47 +430,63 @@ export default function CustomOrderPage() {
         },
       ];
 
-      const geminiRes = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=${apiKey}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: contentsHistory,
-            systemInstruction: { parts: [{ text: CHATBOT_PROMPT_ENGINEER_SYSTEM }] },
-            generationConfig: {
-              responseMimeType: "application/json",
-              responseSchema: {
-                type: "OBJECT",
-                properties: {
-                  intent_type: {
-                    type: "STRING",
-                    enum: ["chat_or_question", "new_design", "edit_design"],
-                  },
-                  chat_response: { type: "STRING" },
-                  should_generate_image: { type: "BOOLEAN" },
-                  suggested_category: { type: "STRING", nullable: true },
-                  cloudflare_prompt: { type: "STRING", nullable: true },
-                },
-                required: ["intent_type", "chat_response", "should_generate_image"],
+      const geminiRes = await fetchGeminiWithRetry(apiKey, {
+        contents: contentsHistory,
+        systemInstruction: { parts: [{ text: CHATBOT_PROMPT_ENGINEER_SYSTEM }] },
+        generationConfig: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: "OBJECT",
+            properties: {
+              intent_type: {
+                type: "STRING",
+                enum: ["chat_or_question", "new_design", "edit_design"],
               },
+              chat_response: { type: "STRING" },
+              should_generate_image: { type: "BOOLEAN" },
+              suggested_category: { type: "STRING", nullable: true },
+              cloudflare_prompt: { type: "STRING", nullable: true },
             },
-          }),
-        }
-      );
+            required: ["intent_type", "chat_response", "should_generate_image"],
+          },
+        },
+      });
+
+      let parsedAi: {
+        intent_type: "chat_or_question" | "new_design" | "edit_design";
+        chat_response: string;
+        should_generate_image: boolean;
+        suggested_category?: string | null;
+        cloudflare_prompt?: string | null;
+      };
 
       if (!geminiRes.ok) {
-        const errText = await geminiRes.text();
-        throw new Error(`Gemini API Error (${geminiRes.status}): ${errText}`);
+        // If Gemini is temporarily overloaded (503/429) during a forced image generation (Form/Regenerate),
+        // fall back directly to a structured fuzzy-wire prompt so image generation still succeeds.
+        if (
+          (geminiRes.status === 503 || geminiRes.status === 429) &&
+          options?.forceGenerate
+        ) {
+          parsedAi = {
+            intent_type: "new_design",
+            chat_response: "Generating your fuzzy wire concept preview now! ✨",
+            should_generate_image: true,
+            suggested_category: category,
+            cloudflare_prompt: `A densely constructed DIY craft built entirely from hundreds of twisted, coiled, and folded fluffy pipe cleaner chenille stems. The surface is visibly bristly, hairy, and deeply fuzzy with visible coiled wire structure, zero smooth plastic, zero porcelain, zero real flowers, zero silk. Design request: ${userPrompt}. Cozy indoor studio lighting, macro product photograph on a clean aesthetic background highlighting the dense tangle of bristly pipe cleaner fibers.`,
+          };
+        } else {
+          const errText = await geminiRes.text();
+          throw new Error(`Gemini API Error (${geminiRes.status}): ${errText}`);
+        }
+      } else {
+        const geminiData = await geminiRes.json();
+        let rawText = geminiData.candidates?.[0]?.content?.parts?.[0]?.text;
+
+        if (!rawText) throw new Error("Empty response from Gemini AI.");
+
+        rawText = rawText.replace(/^```json\s*/i, "").replace(/\s*```$/, "").trim();
+        parsedAi = JSON.parse(rawText);
       }
-
-      const geminiData = await geminiRes.json();
-      let rawText = geminiData.candidates?.[0]?.content?.parts?.[0]?.text;
-
-      if (!rawText) throw new Error("Empty response from Gemini AI.");
-
-      rawText = rawText.replace(/^```json\s*/i, "").replace(/\s*```$/, "").trim();
-      const parsedAi = JSON.parse(rawText);
 
       const isDesignIntent =
         parsedAi.intent_type === "new_design" ||
@@ -333,7 +503,7 @@ export default function CustomOrderPage() {
         setCategory(parsedAi.suggested_category);
       }
 
-      appendLocalChatMessage({
+      appendStudioMessage({
         id: `b-${Date.now()}`,
         sender: "AI",
         text: parsedAi.chat_response,
@@ -353,6 +523,26 @@ export default function CustomOrderPage() {
         hasValidPrompt;
 
       if (shouldGenerateImage) {
+        // Enforce 10 image generations per day per account
+        const latestCount = readDailyUsageCount(accountId);
+        if (latestCount >= DAILY_IMAGE_GENERATION_LIMIT) {
+          setDailyGenerationsUsed(latestCount);
+          toast.error(
+            `Daily limit reached (${DAILY_IMAGE_GENERATION_LIMIT}/${DAILY_IMAGE_GENERATION_LIMIT} generations used today).`
+          );
+          appendStudioMessage({
+            id: `limit-${Date.now()}`,
+            sender: "AI",
+            text: `You have reached your daily quota of ${DAILY_IMAGE_GENERATION_LIMIT} AI concept image generations for this account today. You can continue chatting about design ideas or submit your order below, and your 10 generations will reset tomorrow! 🌸`,
+          });
+          return;
+        }
+
+        // Reserve 1 generation slot for today
+        const nextUsageCount = latestCount + 1;
+        updateDailyUsage(nextUsageCount);
+        reservedQuotaSlot = true;
+
         setIsImageGenerating(true);
         const cfRes = await fetch("https://withered-boat-9829.gata-andrie.workers.dev", {
           method: "POST",
@@ -380,12 +570,14 @@ export default function CustomOrderPage() {
           finalImageUrl = await blobToBase64(blob);
         }
 
-        appendLocalChatMessage({
+        const leftAfter = Math.max(0, DAILY_IMAGE_GENERATION_LIMIT - nextUsageCount);
+
+        appendStudioMessage({
           id: `img-${Date.now()}`,
           sender: "AI",
-          text: "Here is your generated fuzzy wire concept! ✨",
+          text: `Here is your generated fuzzy wire concept! ✨ (${leftAfter} of ${DAILY_IMAGE_GENERATION_LIMIT} daily generations remaining)`,
           imageUrl: finalImageUrl,
-          prompt: parsedAi.cloudflare_prompt,
+          prompt: parsedAi.cloudflare_prompt!,
         });
         logChatMessage(
           sessionId ?? activeChatSessionId,
@@ -396,19 +588,35 @@ export default function CustomOrderPage() {
         setAiModal({
           isOpen: true,
           imageUrl: finalImageUrl,
-          prompt: parsedAi.cloudflare_prompt,
+          prompt: parsedAi.cloudflare_prompt!,
           isAdded: false,
         });
 
-        toast.success("AI Concept generated!");
+        toast.success(
+          `AI Concept generated! (${leftAfter}/${DAILY_IMAGE_GENERATION_LIMIT} left today)`
+        );
       }
     } catch (error) {
+      // Roll back the reserved generation slot if generation failed before returning an image
+      if (reservedQuotaSlot) {
+        updateDailyUsage(readDailyUsageCount(accountId) - 1);
+      }
       console.error("AI Pipeline Error:", error);
-      toast.error("AI Generation encountered an error.");
-      appendLocalChatMessage({
+      const isOverloaded =
+        error instanceof Error &&
+        (error.message.includes("(503)") || error.message.includes("(429)"));
+
+      toast.error(
+        isOverloaded
+          ? "AI server is temporarily busy. Please try again in a few seconds."
+          : "AI Generation encountered an error."
+      );
+      appendStudioMessage({
         id: `err-${Date.now()}`,
         sender: "AI",
-        text: "I'm sorry, my design engine encountered an error. Please try again.",
+        text: isOverloaded
+          ? "Our AI design server is experiencing high demand right now. Please wait a few seconds and send your message again! 🌸"
+          : "I'm sorry, my design engine encountered an error. Please try again.",
       });
     } finally {
       setIsAiThinking(false);
@@ -417,6 +625,13 @@ export default function CustomOrderPage() {
   }
 
   function handleFormToAi() {
+    if (remainingGenerations <= 0) {
+      toast.error(
+        `Daily limit reached (${DAILY_IMAGE_GENERATION_LIMIT}/${DAILY_IMAGE_GENERATION_LIMIT} generations used today).`
+      );
+      return;
+    }
+
     const selectedMaterialsSummary = customizedMaterials
       .filter((m) => (quantities[m.id] || 0) > 0)
       .map((m) => `${quantities[m.id]}x ${m.name}`)
@@ -668,17 +883,29 @@ export default function CustomOrderPage() {
 
         {/* ── AI Co-Designer Studio (Isolated outside order form) ── */}
         <div className="mb-6 sm:mb-8 bg-[#1a1316] border border-[#ca498c]/40 rounded-[20px] overflow-hidden shadow-[0_10px_40px_rgba(209,126,165,0.15)] flex flex-col">
-          <div className="bg-[#ca498c]/10 border-b border-[#ca498c]/30 px-4 sm:px-6 py-3.5 sm:py-4 flex items-center justify-between gap-2">
+          <div className="bg-[#ca498c]/10 border-b border-[#ca498c]/30 px-4 sm:px-6 py-3.5 sm:py-4 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Bot className="w-5 h-5 text-[#ca498c]" />
               <h2 className="font-serif text-base sm:text-lg text-white">AI Co-Designer Studio</h2>
             </div>
             <div className="flex items-center gap-2">
-              {sharedChatHistory.length > 0 && (
+              <span
+                className={`text-[11px] px-2.5 py-1 rounded-full font-medium border ${
+                  remainingGenerations === 0
+                    ? "bg-red-500/20 border-red-400/50 text-red-200"
+                    : remainingGenerations <= 3
+                    ? "bg-amber-500/20 border-amber-400/50 text-amber-200"
+                    : "bg-white/10 border-white/15 text-white/85"
+                }`}
+              >
+                {remainingGenerations}/{DAILY_IMAGE_GENERATION_LIMIT} generations left today
+              </span>
+
+              {studioMessages.length > 1 && (
                 <button
                   type="button"
-                  onClick={resetChatSession}
-                  title="Start New Chat"
+                  onClick={handleResetStudioChat}
+                  title="Start New Studio Chat"
                   className="w-7 h-7 rounded-full bg-white/5 hover:bg-white/15 flex items-center justify-center text-white/70 hover:text-white transition-colors cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
@@ -751,7 +978,11 @@ export default function CustomOrderPage() {
                   }
                 }
               }}
-              placeholder="Describe a fuzzy wire bouquet, doll, or custom gift..."
+              placeholder={
+                remainingGenerations > 0
+                  ? "Describe a fuzzy wire bouquet, doll, or custom gift..."
+                  : "Daily image limit reached (10/10) — you can still ask design questions..."
+              }
               className="flex-1 min-w-0 bg-black/40 border border-white/20 rounded-full px-3.5 sm:px-4 py-2.5 text-xs sm:text-sm text-white outline-none focus:border-[#ca498c]"
             />
             <button
@@ -1004,11 +1235,13 @@ export default function CustomOrderPage() {
               <button
                 type="button"
                 onClick={handleFormToAi}
-                disabled={isAiThinking || isImageGenerating || isUploading}
-                className="flex-1 h-12 sm:h-14 bg-white/10 hover:bg-white/20 border border-white/20 text-white font-medium rounded-full transition-all flex items-center justify-center gap-2 cursor-pointer text-xs sm:text-sm px-4"
+                disabled={isAiThinking || isImageGenerating || isUploading || remainingGenerations <= 0}
+                className="flex-1 h-12 sm:h-14 bg-white/10 hover:bg-white/20 border border-white/20 text-white font-medium rounded-full transition-all flex items-center justify-center gap-2 cursor-pointer text-xs sm:text-sm px-4 disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 {isAiThinking || isImageGenerating ? <Loader2 className="w-5 h-5 animate-spin" /> : <ImageIcon className="w-5 h-5" />}
-                Generate Concept from Form
+                {remainingGenerations > 0
+                  ? `Generate Concept from Form (${remainingGenerations}/${DAILY_IMAGE_GENERATION_LIMIT})`
+                  : `Daily Limit Reached (0/${DAILY_IMAGE_GENERATION_LIMIT})`}
               </button>
 
               <button
@@ -1330,10 +1563,13 @@ export default function CustomOrderPage() {
                         { displayUserText: "Regenerate concept ✨", forceGenerate: true }
                       )
                     }
-                    disabled={isAiThinking || isImageGenerating}
-                    className="w-full sm:w-auto px-4 py-2.5 bg-white/10 hover:bg-white/20 border border-white/20 rounded-full text-xs text-white font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    disabled={isAiThinking || isImageGenerating || remainingGenerations <= 0}
+                    className="w-full sm:w-auto px-4 py-2.5 bg-white/10 hover:bg-white/20 border border-white/20 rounded-full text-xs text-white font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isImageGenerating ? "animate-spin" : ""}`} /> Regenerate
+                    <RefreshCw className={`w-3.5 h-3.5 ${isImageGenerating ? "animate-spin" : ""}`} />
+                    {remainingGenerations > 0
+                      ? `Regenerate (${remainingGenerations} left)`
+                      : "Daily Limit Reached"}
                   </button>
 
                   <div className="flex items-center gap-2 w-full sm:w-auto justify-end">

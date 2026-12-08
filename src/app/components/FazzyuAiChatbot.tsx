@@ -29,12 +29,12 @@ FAZZYU CREATIONS KNOWLEDGE BASE:
   2. Fuzzy Wire Dolls & Keychains: Custom handmade miniature and medium dolls sculpted from twisted chenille stems (chibi characters, graduation dolls, couple dolls, keychains, or mini dolls tucked inside flower bouquets). Customers can customize hair color, outfit colors, accessories, and character theme.
   3. Themed Arrangements: Character-inspired bouquets and dolls (e.g., Rapunzel, Mickey & Minnie, graduation, birthdays, anniversaries).
   4. Crafts: Desk charms, mini potted fuzzy wire plants, and custom keepsakes.
-- Custom Order & AI Studio: Customers can customize flower quantities, wrapper styles, color palettes, sizes (Mini to Extra Large / Custom), or describe a custom doll on the [Customize Your Creation](/shop/customize) page, which also generates an AI visual concept.
+- Custom Order & AI Studio: Customers can customize flower quantities, wrapper styles, color palettes, sizes (Mini to Extra Large / Custom), or describe a custom doll on the [Customize Your Creation](/shop/customize) page, which also generates an AI visual concept (up to 10 image generations per day per account).
 - Store Policies: 30% minimum downpayment required to start crafting. Completion takes 2 to 5 days. Payments accepted via GCASH and CASH. Final orders sync directly to Facebook Messenger (m.me/fazzyuu).
 - Tone & Style: Warm, welcoming, helpful, polite, soft floral aesthetic with cute emojis (🌸, 💖, 🌷, 🧸, ✨). Keep answers clear, accurate, and concise.
 
 CONVERSATION MEMORY RULE:
-You have access to the customer's ongoing conversation history across the website (including messages from the Custom Order AI Co-Designer). Always use prior messages for context so the customer never has to repeat their bouquet or doll preferences.
+Use the messages in this homepage chat window for context so the customer never has to repeat their questions during this conversation.
 
 DYNAMIC PRODUCT LINKING RULE:
 When a user asks for specific flowers, dolls, or gift items, check the active store products provided below. Recommend matching products with a clickable link formatted as [View Product Name](/shop/PRODUCT_ID). If they want a custom bouquet or custom fuzzy wire doll, link to [Design in Custom Order Studio](/shop/customize) or [View our Shop Catalog](/shop).
@@ -42,6 +42,12 @@ When a user asks for specific flowers, dolls, or gift items, check the active st
 FORMATTING RULE:
 ALWAYS separate your thoughts into short, easy-to-read paragraphs with a blank line between them. Use bullet points if listing multiple items. NEVER reply in one single giant block of text.
 `;
+
+type HomeChatMessage = {
+  id: string;
+  sender: "Customer" | "AI";
+  text: string;
+};
 
 function parseMessageText(text: string) {
   const parts = text.split(/(\*\*.*?\*\*|\[.*?\]\(.*?\))/g);
@@ -93,15 +99,12 @@ export default function FazzyuAiChatbot() {
     products,
     customizedMaterials,
     deliveryZones,
-    activeChatSessionId,
-    sharedChatHistory,
-    ensureChatSession,
-    appendLocalChatMessage,
-    logChatMessage,
-    resetChatSession,
   } = useAppData();
 
   const [isOpen, setIsOpen] = useState(false);
+  const [messages, setMessages] = useState<HomeChatMessage[]>([
+    { id: "welcome", sender: "AI", text: WELCOME_TEXT },
+  ]);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -111,14 +114,13 @@ export default function FazzyuAiChatbot() {
   const [startX, setStartX] = useState(0);
   const [scrollLeft, setScrollLeft] = useState(0);
 
-  const displayMessages = [
-    { id: "welcome", sender: "AI" as const, text: WELCOME_TEXT },
-    ...sharedChatHistory,
-  ];
-
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [sharedChatHistory.length, isLoading, isOpen]);
+  }, [messages.length, isLoading, isOpen]);
+
+  function handleResetHomeChat() {
+    setMessages([{ id: "welcome", sender: "AI", text: WELCOME_TEXT }]);
+  }
 
   const handleMouseDown = (e: React.MouseEvent) => {
     setIsDragging(true);
@@ -142,15 +144,14 @@ export default function FazzyuAiChatbot() {
     const query = (textToSend || input).trim();
     if (!query || isLoading) return;
 
-    const sessionId = await ensureChatSession();
-    const userMsg = {
+    const userMsg: HomeChatMessage = {
       id: `u-${Date.now()}`,
-      sender: "Customer" as const,
+      sender: "Customer",
       text: query,
     };
 
-    appendLocalChatMessage(userMsg);
-    logChatMessage(sessionId, "Customer", query);
+    const priorTurns = messages.filter((m) => m.id !== "welcome");
+    setMessages((prev) => [...prev, userMsg]);
     setInput("");
     setIsLoading(true);
 
@@ -193,8 +194,7 @@ export default function FazzyuAiChatbot() {
       const enhancedSystemInstruction =
         SYSTEM_INSTRUCTION + catalogContext + materialsContext + zonesContext;
 
-      // Send full shared conversation history (last 20 turns) so context persists across pages
-      const contentsHistory = [...sharedChatHistory.slice(-20), userMsg].map((m) => ({
+      const contentsHistory = [...priorTurns.slice(-20), userMsg].map((m) => ({
         role: m.sender === "Customer" ? "user" : "model",
         parts: [{ text: m.text }],
       }));
@@ -238,22 +238,27 @@ export default function FazzyuAiChatbot() {
         data.candidates?.[0]?.content?.parts?.[0]?.text ||
         "I'm here to help with Fazzyu Creations! Ask me about our fuzzy wire bouquets, custom dolls, or orders. 🌸";
 
-      appendLocalChatMessage({
-        id: `b-${Date.now()}`,
-        sender: "AI",
-        text: botReplyText,
-      });
-      logChatMessage(sessionId ?? activeChatSessionId, "AI", botReplyText);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `b-${Date.now()}`,
+          sender: "AI",
+          text: botReplyText,
+        },
+      ]);
     } catch (err) {
       console.error("Chatbot API execution error:", err);
       const fallbackText =
         "I'm receiving a very high volume of messages right now! 🌸\n\nYou can browse our collection here: [View our Shop Catalog](/shop) or design a custom piece here: [Custom Order Studio](/shop/customize)\n\nPlease message Yuri directly on Facebook for urgent orders! 💖";
 
-      appendLocalChatMessage({
-        id: `e-${Date.now()}`,
-        sender: "AI",
-        text: fallbackText,
-      });
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `e-${Date.now()}`,
+          sender: "AI",
+          text: fallbackText,
+        },
+      ]);
     } finally {
       setIsLoading(false);
     }
@@ -281,15 +286,15 @@ export default function FazzyuAiChatbot() {
                     Fazzyu AI Assistant <Sparkles className="w-4 h-4 text-[#ca498c]" />
                   </h3>
                   <p className="text-[11px] text-white/60 font-sans">
-                    Synced with Custom Order Studio
+                    Bouquet, Doll & Store Guide
                   </p>
                 </div>
               </div>
               <div className="flex items-center gap-1.5">
-                {sharedChatHistory.length > 0 && (
+                {messages.length > 1 && (
                   <button
                     type="button"
-                    onClick={resetChatSession}
+                    onClick={handleResetHomeChat}
                     title="Start New Chat"
                     className="w-8 h-8 rounded-full bg-white/5 hover:bg-white/15 flex items-center justify-center text-white/70 hover:text-white transition-colors cursor-pointer"
                   >
@@ -308,7 +313,7 @@ export default function FazzyuAiChatbot() {
             {/* Chat Body */}
             <div className="flex-1 p-3 sm:p-4 overflow-y-auto space-y-4 font-sans text-sm">
               <AnimatePresence initial={false}>
-                {displayMessages.map((m) => (
+                {messages.map((m) => (
                   <motion.div
                     key={m.id}
                     initial={{ opacity: 0, y: 15, scale: 0.95 }}
@@ -339,13 +344,6 @@ export default function FazzyuAiChatbot() {
                       }`}
                     >
                       {parseMessageText(m.text)}
-                      {m.imageUrl && (
-                        <img
-                          src={m.imageUrl}
-                          alt="Generated Concept"
-                          className="mt-2 rounded-[12px] border border-white/15 max-h-[180px] w-full object-cover"
-                        />
-                      )}
                     </div>
                   </motion.div>
                 ))}

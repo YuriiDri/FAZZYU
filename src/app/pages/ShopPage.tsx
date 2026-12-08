@@ -19,6 +19,17 @@ import imgFallback from "@/imports/ShopPage/bd0d35e3b33ca2ee7e667baf374d09ada53d
 
 const SORT_OPTIONS = ["Popular", "Price: Low to High", "Price: High to Low", "Newest"];
 
+const ORDER_ONLY_STATUSES = new Set([
+  "pending",
+  "processing",
+  "in progress",
+  "out for delivery",
+  "delivered",
+  "completed",
+  "cancelled",
+  "canceled",
+]);
+
 type ShopItem = {
   id: string;
   name: string;
@@ -32,6 +43,7 @@ function isStorefrontItem(o: Order): boolean {
   const id = (o.id || "").trim().toUpperCase();
   const title = (o.title || "").trim().toLowerCase();
   const category = (o.category || "").trim().toLowerCase();
+  const status = (o.status || "").trim().toLowerCase();
   const price = Number(o.price ?? 0);
   const extra = o as Order & {
     isCustom?: boolean;
@@ -40,6 +52,10 @@ function isStorefrontItem(o: Order): boolean {
     type?: string;
   };
 
+  // Exclude customer order fulfillment statuses (Pending, Delivered, Cancelled, etc.)
+  if (ORDER_ONLY_STATUSES.has(status)) return false;
+
+  // Exclude custom order IDs and flags
   if (
     id.startsWith("#YC-CUST-") ||
     id.startsWith("YC-CUST-") ||
@@ -56,9 +72,10 @@ function isStorefrontItem(o: Order): boolean {
     return false;
   }
 
+  // Exclude custom-request titles and invalid prices
   if (category === "custom") return false;
   if (title === "custom creation") return false;
-  if (title.startsWith("custom ") && (price <= 0 || o.status === "Pending")) {
+  if (title.startsWith("custom ") || title.startsWith("customized ")) {
     return false;
   }
   if (price <= 0) return false;
@@ -80,17 +97,32 @@ export default function ShopPage() {
   const [showSort, setShowSort] = useState(false);
   const [isHighlightsHidden, setIsHighlightsHidden] = useState(false);
 
-  // Exclude client-submitted custom orders & "Custom Creation" placeholders from the public shop
-  const shopItems: ShopItem[] = orders
-    .filter(isStorefrontItem)
-    .map((o) => ({
-      id: o.id,
-      name: o.title,
-      price: o.price,
-      category: o.category,
-      status: o.status,
-      image: o.images && o.images.length > 0 ? o.images[0] : imgFallback,
-    }));
+  // Exclude customer orders & deduplicate storefront products by normalized product name
+  const uniqueStorefrontOrders = Array.from(
+    orders
+      .filter(isStorefrontItem)
+      .reduce((map, current) => {
+        const key = (current.title || current.id).trim().toLowerCase();
+        const existing = map.get(key);
+        if (
+          !existing ||
+          (existing.status !== "Available" && current.status === "Available")
+        ) {
+          map.set(key, current);
+        }
+        return map;
+      }, new Map<string, Order>())
+      .values()
+  );
+
+  const shopItems: ShopItem[] = uniqueStorefrontOrders.map((o) => ({
+    id: o.id,
+    name: o.title,
+    price: o.price,
+    category: o.category,
+    status: o.status,
+    image: o.images && o.images.length > 0 ? o.images[0] : imgFallback,
+  }));
 
   // Preserve the order in which items were highlighted
   const highlightedItems: ShopItem[] = highlightedIds
