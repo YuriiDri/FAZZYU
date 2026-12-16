@@ -14,17 +14,40 @@ const fallbackImages = [imgSampleImage, imgThumb1, imgThumb2];
 export default function ItemPage() {
   const { id: rawId } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { orders } = useAppData();
+  const { orders, products } = useAppData();
   const { isHighlighted, toggleHighlight } = useHighlightedProducts();
 
   const id = rawId ? decodeURIComponent(rawId) : "";
 
-  const order = orders.find(
+  const matchedOrder = orders.find(
     (o) =>
       String(o.id) === String(id) ||
+      String(o.id).toLowerCase() === `#yc-${id}`.toLowerCase() ||
       encodeURIComponent(String(o.id)) === rawId ||
       o.title.toLowerCase() === id.toLowerCase()
   );
+
+  const matchedProduct = !matchedOrder
+    ? products.find(
+        (p) =>
+          String(p.id) === String(id) ||
+          `#yc-${p.id}` === id.toLowerCase() ||
+          p.name.toLowerCase() === id.toLowerCase()
+      )
+    : undefined;
+
+  const order =
+    matchedOrder ??
+    (matchedProduct
+      ? {
+          id: `#YC-${matchedProduct.id}`,
+          title: matchedProduct.name,
+          price: matchedProduct.price,
+          status: matchedProduct.status === "Available" ? "Available" : "Out of Stock",
+          description: matchedProduct.description,
+          images: matchedProduct.image ? [matchedProduct.image] : [],
+        }
+      : undefined);
 
   const images = order?.images && order.images.length > 0 ? order.images : fallbackImages;
   const [mainIndex, setMainIndex] = useState(0);
