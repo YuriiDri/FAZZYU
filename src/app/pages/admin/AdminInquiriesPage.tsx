@@ -20,6 +20,7 @@ import {
   ChevronDown,
   ChevronUp,
   Plus,
+  AlertTriangle,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -83,14 +84,41 @@ type ParsedInquiryPhotobooth = {
   scrapbookImageUrl?: string;
 };
 
+type QrSnapshotInput = {
+  shareCode: string;
+  presetId: string;
+  title: string;
+  subtitle: string;
+  filterId: PhotoboothFilterId;
+  location: string;
+  autoStickers: boolean;
+  leftPolaroidUrl: string;
+  rightPolaroidUrl: string;
+  leftCaption: string;
+  rightCaption: string;
+  scrapbookImgUrl: string;
+  scrapbookTitle: string;
+  scrapbookText: string;
+  envelopeLetter: string;
+};
+
+const DEFAULT_PUBLIC_SITE_URL = "https://fazzyu.vercel.app";
+
 function getDirectPhotoboothUrl(shareCode: string): string {
   const envBase = (
     import.meta.env.VITE_PUBLIC_SITE_URL as string | undefined
   )?.trim();
-  const origin = (
-    envBase || (typeof window !== "undefined" ? window.location.origin : "")
-  ).replace(/\/+$/, "");
-  return `${origin}/photobooth?code=${encodeURIComponent(shareCode.trim())}`;
+  const browserOrigin =
+    typeof window !== "undefined" ? window.location.origin : "";
+  const isLocalOrigin = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(
+    browserOrigin
+  );
+  const fallbackOrigin =
+    !browserOrigin || isLocalOrigin ? DEFAULT_PUBLIC_SITE_URL : browserOrigin;
+  const origin = (envBase || fallbackOrigin).replace(/\/+$/, "");
+  return `${origin}/photobooth?code=${encodeURIComponent(
+    shareCode.trim().toUpperCase()
+  )}`;
 }
 
 function getQrPngUrl(shareCode: string): string {
@@ -98,6 +126,26 @@ function getQrPngUrl(shareCode: string): string {
   return `https://api.qrserver.com/v1/create-qr-code/?size=512x512&margin=16&ecc=M&data=${encodeURIComponent(
     target
   )}`;
+}
+
+function buildQrSnapshot(input: QrSnapshotInput): string {
+  return JSON.stringify({
+    shareCode: input.shareCode.trim().toUpperCase(),
+    presetId: input.presetId,
+    title: input.title.trim(),
+    subtitle: input.subtitle.trim(),
+    filterId: input.filterId,
+    location: input.location.trim(),
+    autoStickers: input.autoStickers,
+    leftPolaroidUrl: input.leftPolaroidUrl.trim(),
+    rightPolaroidUrl: input.rightPolaroidUrl.trim(),
+    leftCaption: input.leftCaption.trim(),
+    rightCaption: input.rightCaption.trim(),
+    scrapbookImgUrl: input.scrapbookImgUrl.trim(),
+    scrapbookTitle: input.scrapbookTitle.trim(),
+    scrapbookText: input.scrapbookText.trim(),
+    envelopeLetter: input.envelopeLetter.trim(),
+  });
 }
 
 function parseInquiryPhotobooth(inq: InquiryRecord): ParsedInquiryPhotobooth {
@@ -172,6 +220,7 @@ export default function AdminInquiriesPage() {
 
   const [inquiries, setInquiries] = useState<InquiryRecord[]>([]);
   const [qrRecords, setQrRecords] = useState<PhotoboothQrRecord[]>([]);
+  const [qrLoadError, setQrLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<
@@ -205,6 +254,8 @@ export default function AdminInquiriesPage() {
   const [qrScrapbookText, setQrScrapbookText] = useState("");
   const [qrEnvelopeLetter, setQrEnvelopeLetter] = useState("");
   const [qrLinkedCode, setQrLinkedCode] = useState<string | null>(null);
+  const [qrSavedSnapshot, setQrSavedSnapshot] = useState<string>("");
+  const [qrTouched, setQrTouched] = useState(false);
   const [isSavingQr, setIsSavingQr] = useState(false);
   const [copiedKey, setCopiedKey] = useState<"code" | "link" | null>(null);
 
@@ -218,9 +269,14 @@ export default function AdminInquiriesPage() {
     try {
       const rows = await getPhotoboothQrCodes();
       setQrRecords(rows);
+      setQrLoadError(null);
       return rows;
-    } catch (err) {
+    } catch (err: any) {
+      const msg =
+        err?.message || "Could not load existing Photobooth QR codes.";
       console.error("Failed to fetch photobooth QR codes:", err);
+      setQrLoadError(msg);
+      toast.error(`QR table read failed: ${msg}`);
       return [];
     }
   }, [getPhotoboothQrCodes]);
@@ -343,34 +399,64 @@ export default function AdminInquiriesPage() {
       auto_stickers: rec.autoStickers,
     });
 
-    setQrShareCode(rec.shareCode);
+    const normalizedCode = rec.shareCode.trim().toUpperCase();
+    const nextTitle = hydrated?.title || rec.bannerTitle || preset.name;
+    const nextSubtitle = hydrated?.subtitle || "";
+    const nextFilterId: PhotoboothFilterId =
+      hydrated?.filterId || preset.defaultFilterId || "original";
+    const nextLocation =
+      hydrated?.locationLabel || preset.defaultLocation || "Parañaque City";
+    const nextAutoStickers = hydrated?.autoStickers ?? rec.autoStickers;
+    const nextLeftPolaroidUrl = hydrated?.leftPolaroidUrl || "";
+    const nextRightPolaroidUrl = hydrated?.rightPolaroidUrl || "";
+    const nextLeftCaption =
+      hydrated?.leftCaption || preset.defaultPolaroidCaptions?.[0] || "";
+    const nextRightCaption =
+      hydrated?.rightCaption || preset.defaultPolaroidCaptions?.[1] || "";
+    const nextScrapbookImgUrl = hydrated?.scrapbookImageUrl || "";
+    const nextScrapbookTitle =
+      hydrated?.scrapbookTitle || preset.defaultScrapbookTitle || "";
+    const nextScrapbookText =
+      hydrated?.scrapbookText || preset.defaultScrapbookText || "";
+    const nextEnvelopeLetter =
+      hydrated?.envelopeLetter || preset.defaultEnvelopeLetter || "";
+
+    setQrShareCode(normalizedCode);
     setQrPresetId(preset.id);
-    setQrTitle(hydrated?.title || rec.bannerTitle || preset.name);
-    setQrSubtitle(hydrated?.subtitle || "");
-    setQrFilterId(hydrated?.filterId || preset.defaultFilterId || "original");
-    setQrLocation(
-      hydrated?.locationLabel || preset.defaultLocation || "Parañaque City"
+    setQrTitle(nextTitle);
+    setQrSubtitle(nextSubtitle);
+    setQrFilterId(nextFilterId);
+    setQrLocation(nextLocation);
+    setQrAutoStickers(nextAutoStickers);
+    setQrLeftPolaroidUrl(nextLeftPolaroidUrl);
+    setQrRightPolaroidUrl(nextRightPolaroidUrl);
+    setQrLeftCaption(nextLeftCaption);
+    setQrRightCaption(nextRightCaption);
+    setQrScrapbookImgUrl(nextScrapbookImgUrl);
+    setQrScrapbookTitle(nextScrapbookTitle);
+    setQrScrapbookText(nextScrapbookText);
+    setQrEnvelopeLetter(nextEnvelopeLetter);
+    setQrLinkedCode(normalizedCode);
+    setQrTouched(false);
+    setQrSavedSnapshot(
+      buildQrSnapshot({
+        shareCode: normalizedCode,
+        presetId: preset.id,
+        title: nextTitle,
+        subtitle: nextSubtitle,
+        filterId: nextFilterId,
+        location: nextLocation,
+        autoStickers: nextAutoStickers,
+        leftPolaroidUrl: nextLeftPolaroidUrl,
+        rightPolaroidUrl: nextRightPolaroidUrl,
+        leftCaption: nextLeftCaption,
+        rightCaption: nextRightCaption,
+        scrapbookImgUrl: nextScrapbookImgUrl,
+        scrapbookTitle: nextScrapbookTitle,
+        scrapbookText: nextScrapbookText,
+        envelopeLetter: nextEnvelopeLetter,
+      })
     );
-    setQrAutoStickers(hydrated?.autoStickers ?? rec.autoStickers);
-    setQrLeftPolaroidUrl(hydrated?.leftPolaroidUrl || "");
-    setQrRightPolaroidUrl(hydrated?.rightPolaroidUrl || "");
-    setQrLeftCaption(
-      hydrated?.leftCaption || preset.defaultPolaroidCaptions?.[0] || ""
-    );
-    setQrRightCaption(
-      hydrated?.rightCaption || preset.defaultPolaroidCaptions?.[1] || ""
-    );
-    setQrScrapbookImgUrl(hydrated?.scrapbookImageUrl || "");
-    setQrScrapbookTitle(
-      hydrated?.scrapbookTitle || preset.defaultScrapbookTitle || ""
-    );
-    setQrScrapbookText(
-      hydrated?.scrapbookText || preset.defaultScrapbookText || ""
-    );
-    setQrEnvelopeLetter(
-      hydrated?.envelopeLetter || preset.defaultEnvelopeLetter || ""
-    );
-    setQrLinkedCode(rec.shareCode);
   }
 
   function findLinkedQrForInquiry(
@@ -398,6 +484,7 @@ export default function AdminInquiriesPage() {
     setStreet("");
     setPaymentMethod("GCash");
     setCopiedKey(null);
+    setQrTouched(false);
 
     const parsed = parseInquiryPhotobooth(inq);
     const matchedQr = findLinkedQrForInquiry(inq, parsed, qrRecords);
@@ -423,6 +510,7 @@ export default function AdminInquiriesPage() {
       setQrMode("create");
       setIsQrPanelOpen(parsed.hasAddon);
       setQrLinkedCode(null);
+      setQrSavedSnapshot("");
       setQrShareCode(parsed.shareCode || generateUniqueShareCode(qrRecords));
       setQrPresetId(defaultPreset.id);
       setQrTitle(parsed.title || `For ${inq.customerName}`);
@@ -453,6 +541,8 @@ export default function AdminInquiriesPage() {
     setQrMode(mode);
     if (mode === "create") {
       setQrLinkedCode(null);
+      setQrSavedSnapshot("");
+      setQrTouched(true);
       if (
         !qrShareCode ||
         qrRecords.some(
@@ -472,6 +562,7 @@ export default function AdminInquiriesPage() {
     const found = PHOTOBOOTH_PRESETS.find((p) => p.name === presetName);
     if (!found) return;
     setQrPresetId(found.id);
+    setQrTouched(true);
     if (found.defaultLocation && !qrLocation.trim()) {
       setQrLocation(found.defaultLocation);
     }
@@ -496,18 +587,85 @@ export default function AdminInquiriesPage() {
     }
   }
 
-  async function handleSaveQrCode() {
-    if (!selected) return;
+  const normalizedQrShareCode = qrShareCode.trim().toUpperCase();
+  const isCodeFormatValid = isShortShareCode(normalizedQrShareCode);
+  const currentQrSnapshot = buildQrSnapshot({
+    shareCode: normalizedQrShareCode,
+    presetId: qrPresetId,
+    title: qrTitle,
+    subtitle: qrSubtitle,
+    filterId: qrFilterId,
+    location: qrLocation,
+    autoStickers: qrAutoStickers,
+    leftPolaroidUrl: qrLeftPolaroidUrl,
+    rightPolaroidUrl: qrRightPolaroidUrl,
+    leftCaption: qrLeftCaption,
+    rightCaption: qrRightCaption,
+    scrapbookImgUrl: qrScrapbookImgUrl,
+    scrapbookTitle: qrScrapbookTitle,
+    scrapbookText: qrScrapbookText,
+    envelopeLetter: qrEnvelopeLetter,
+  });
+
+  const isCurrentCodeSaved = Boolean(
+    qrLinkedCode && qrLinkedCode.toUpperCase() === normalizedQrShareCode
+  );
+  const hasUnsavedQrChanges =
+    isCurrentCodeSaved && qrSavedSnapshot !== currentQrSnapshot;
+
+  const hasBase64ImageInMeta = [
+    qrLeftPolaroidUrl,
+    qrRightPolaroidUrl,
+    qrScrapbookImgUrl,
+  ].some((u) => /^data:image\//i.test(u.trim()));
+
+  function validateQrFieldsBeforeSave(): {
+    ok: boolean;
+    error?: string;
+    cleanCode?: string;
+  } {
     const cleanCode = qrShareCode.trim().toUpperCase();
     if (!cleanCode) {
-      toast.error("Please generate or enter a share code.");
-      return;
+      return { ok: false, error: "Please generate or enter a share code." };
+    }
+    if (!isShortShareCode(cleanCode)) {
+      return {
+        ok: false,
+        error:
+          'Share code must match "FAZZYU-PB-XXXX" (4 to 12 letters/numbers). Click Refresh to generate one.',
+      };
     }
     if (!qrTitle.trim()) {
-      toast.error("Please enter a banner title for this QR photobooth.");
-      return;
+      return {
+        ok: false,
+        error: "Please enter a banner title for this QR photobooth.",
+      };
     }
 
+    const existsInDb = qrRecords.some(
+      (r) => r.shareCode.toUpperCase() === cleanCode
+    );
+    if (qrMode === "create" && !isCurrentCodeSaved && existsInDb) {
+      return {
+        ok: false,
+        error: `Code "${cleanCode}" already exists in Supabase. Switch to "Reuse Existing QR" to edit it, or click Refresh for a new code.`,
+      };
+    }
+
+    return { ok: true, cleanCode };
+  }
+
+  async function persistQrRecord(
+    orderIdOverride?: string | null
+  ): Promise<{ ok: boolean; code?: string; error?: string }> {
+    if (!selected) return { ok: false, error: "No inquiry selected." };
+
+    const validation = validateQrFieldsBeforeSave();
+    if (!validation.ok || !validation.cleanCode) {
+      return { ok: false, error: validation.error };
+    }
+
+    const cleanCode = validation.cleanCode;
     const activePreset = getPresetById(qrPresetId);
     const isCozy = activePreset.layoutVariant === "cozy-polaroid";
     const encodedSubtitle = encodePhotoboothSubtitleMeta(qrSubtitle, {
@@ -529,27 +687,43 @@ export default function AdminInquiriesPage() {
         : {}),
     });
 
+    const targetOrderId =
+      orderIdOverride !== undefined ? orderIdOverride : selected.linkedOrderId;
+
+    await savePhotoboothQrCode({
+      shareCode: cleanCode,
+      presetId: activePreset.id,
+      bannerTitle: qrTitle.trim().slice(0, 80),
+      bannerSubtitle: encodedSubtitle || undefined,
+      autoStickers: qrAutoStickers,
+      customerId: selected.customerId,
+      orderId: targetOrderId,
+    });
+
+    setQrShareCode(cleanCode);
+    setQrLinkedCode(cleanCode);
+    setQrSavedSnapshot(currentQrSnapshot);
+    setQrTouched(false);
+    await loadQrRecords();
+
+    return { ok: true, code: cleanCode };
+  }
+
+  async function handleSaveQrCode() {
+    if (!selected) return;
     setIsSavingQr(true);
     try {
-      await savePhotoboothQrCode({
-        shareCode: cleanCode,
-        presetId: activePreset.id,
-        bannerTitle: qrTitle.trim().slice(0, 80),
-        bannerSubtitle: encodedSubtitle || undefined,
-        autoStickers: qrAutoStickers,
-        customerId: selected.customerId,
-        orderId: selected.linkedOrderId,
-      });
-
-      setQrShareCode(cleanCode);
-      setQrLinkedCode(cleanCode);
-      await loadQrRecords();
-      toast.success(`Photobooth QR saved: ${cleanCode}`);
+      const result = await persistQrRecord(selected.linkedOrderId);
+      if (!result.ok || !result.code) {
+        toast.error(result.error || "Could not save QR code.");
+        return;
+      }
+      toast.success(`Photobooth QR saved to Supabase: ${result.code}`);
     } catch (err: any) {
       console.error("Failed to save QR photobooth:", err);
       toast.error(
         err?.message ||
-          "Could not save QR code. Check that photobooth_qr_code.banner_subtitle is type text."
+          "Could not save QR code. Check RLS policies and verify photobooth_qr_code.banner_subtitle is type text."
       );
     } finally {
       setIsSavingQr(false);
@@ -557,6 +731,10 @@ export default function AdminInquiriesPage() {
   }
 
   async function handleCopy(text: string, key: "code" | "link") {
+    if (!isCurrentCodeSaved) {
+      toast.error('Click "Save QR to DB" first so this code works live.');
+      return;
+    }
     try {
       await navigator.clipboard.writeText(text);
       setCopiedKey(key);
@@ -570,16 +748,18 @@ export default function AdminInquiriesPage() {
   }
 
   async function handleDownloadQrPng() {
-    const code = qrLinkedCode || qrShareCode.trim().toUpperCase();
-    if (!code) return;
+    if (!isCurrentCodeSaved || !qrLinkedCode) {
+      toast.error('Click "Save QR to DB" first before downloading the QR code.');
+      return;
+    }
     try {
-      const response = await fetch(getQrPngUrl(code));
+      const response = await fetch(getQrPngUrl(qrLinkedCode));
       if (!response.ok) throw new Error("Failed to fetch QR image");
       const blob = await response.blob();
       const blobUrl = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = blobUrl;
-      a.download = `fazzyu-qr-${code.toLowerCase()}.png`;
+      a.download = `fazzyu-qr-${qrLinkedCode.toLowerCase()}.png`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -619,6 +799,22 @@ export default function AdminInquiriesPage() {
       return;
     }
 
+    const parsed =
+      parsedByInquiryId.get(selected.inquiryId) ||
+      parseInquiryPhotobooth(selected);
+    const shouldSaveQr =
+      isQrPanelOpen &&
+      (Boolean(parsed.hasAddon) || isCurrentCodeSaved || qrTouched) &&
+      (!isCurrentCodeSaved || hasUnsavedQrChanges);
+
+    if (shouldSaveQr) {
+      const qrCheck = validateQrFieldsBeforeSave();
+      if (!qrCheck.ok) {
+        toast.error(qrCheck.error || "Please fix the QR Photobooth fields.");
+        return;
+      }
+    }
+
     setIsProcessing(true);
     try {
       // 1. Update customization_inquiry with final_price & Completed status
@@ -650,21 +846,54 @@ export default function AdminInquiriesPage() {
         if (orderErr) throw orderErr;
       }
 
-      // 3. Link any saved/reused QR code record to this order
-      if (qrLinkedCode && targetOrderId) {
-        const { error: qrLinkErr } = await supabase
+      // 3. Save unsaved/edited QR record directly with the order_id, or link already-saved code
+      if (shouldSaveQr) {
+        try {
+          const qrSaveRes = await persistQrRecord(targetOrderId);
+          if (!qrSaveRes.ok) {
+            setSelected((prev) =>
+              prev ? { ...prev, linkedOrderId: targetOrderId } : prev
+            );
+            toast.warning(
+              `Order ${targetOrderId} saved, but QR failed to save: ${qrSaveRes.error}`
+            );
+            await loadInquiries();
+            return;
+          }
+        } catch (qrErr: any) {
+          setSelected((prev) =>
+            prev ? { ...prev, linkedOrderId: targetOrderId } : prev
+          );
+          toast.warning(
+            `Order ${targetOrderId} saved, but QR failed to save: ${
+              qrErr?.message || "Unknown Supabase error"
+            }`
+          );
+          await loadInquiries();
+          return;
+        }
+      } else if (isCurrentCodeSaved && qrLinkedCode && targetOrderId) {
+        const { data: linkedRows, error: qrLinkErr } = await supabase
           .from("photobooth_qr_code")
           .update({
             order_id: targetOrderId,
             customer_id: selected.customerId,
           })
-          .eq("share_code", qrLinkedCode);
+          .eq("share_code", qrLinkedCode)
+          .select("qr_code_id");
 
-        if (qrLinkErr) {
+        if (qrLinkErr || !linkedRows || linkedRows.length === 0) {
           console.error("Failed to link QR code to order:", qrLinkErr);
-          toast.warning(
-            `Order ${targetOrderId} saved, but linking QR ${qrLinkedCode} failed: ${qrLinkErr.message}`
+          setSelected((prev) =>
+            prev ? { ...prev, linkedOrderId: targetOrderId } : prev
           );
+          toast.warning(
+            `Order ${targetOrderId} saved, but linking QR ${qrLinkedCode} failed (${
+              qrLinkErr?.message || "0 rows updated — check RLS UPDATE policy"
+            }).`
+          );
+          await loadInquiries();
+          return;
         }
       }
 
@@ -799,7 +1028,8 @@ export default function AdminInquiriesPage() {
   const activeQrPreset = getPresetById(qrPresetId);
   const isCozySelected = activeQrPreset.layoutVariant === "cozy-polaroid";
   const activeQrFilter =
-    PHOTOBOOTH_FILTERS.find((f) => f.id === qrFilterId) || PHOTOBOOTH_FILTERS[0];
+    PHOTOBOOTH_FILTERS.find((f) => f.id === qrFilterId) ||
+    PHOTOBOOTH_FILTERS[0];
 
   const qrReuseOptionLabels = qrRecords.map((r) => {
     const orderTag = r.orderId ? ` • ${r.orderId}` : "";
@@ -808,9 +1038,17 @@ export default function AdminInquiriesPage() {
     } scans)`;
   });
   const currentReuseLabel =
-    qrReuseOptionLabels.find((lbl) => lbl.startsWith(`${qrShareCode} — `)) ||
+    qrReuseOptionLabels.find((lbl) =>
+      lbl.startsWith(`${(qrLinkedCode || normalizedQrShareCode)} — `)
+    ) ||
     qrReuseOptionLabels[0] ||
     "No existing QR codes";
+
+  const unlinkedCustomerQrCount = selected?.customerId
+    ? qrRecords.filter(
+        (r) => !r.orderId && r.customerId === selected.customerId
+      ).length
+    : 0;
 
   return (
     <div className="text-white">
@@ -1124,7 +1362,7 @@ export default function AdminInquiriesPage() {
                     )}
                     {activeSelectedParsed.envelopeLetter && !isCozySelected && (
                       <p className="text-[11px] text-amber-300/90 pt-1">
-                        Tip: Select &quot;Warm Cocoa Polaroid&quot; below to display the hanging envelope & scrapbook card layout.
+                        Tip: Select &quot;Warm Cocoa Polaroid&quot; below to display the hanging envelope &amp; scrapbook card layout.
                       </p>
                     )}
                   </div>
@@ -1187,6 +1425,7 @@ export default function AdminInquiriesPage() {
                               type="button"
                               onClick={() => {
                                 setQrLeftPolaroidUrl(url);
+                                setQrTouched(true);
                                 toast.success("Set as Left Polaroid.");
                               }}
                               className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-[#c99267]/40 text-[9px] text-white cursor-pointer"
@@ -1197,6 +1436,7 @@ export default function AdminInquiriesPage() {
                               type="button"
                               onClick={() => {
                                 setQrRightPolaroidUrl(url);
+                                setQrTouched(true);
                                 toast.success("Set as Right Polaroid.");
                               }}
                               className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-[#c99267]/40 text-[9px] text-white cursor-pointer"
@@ -1207,6 +1447,7 @@ export default function AdminInquiriesPage() {
                               type="button"
                               onClick={() => {
                                 setQrScrapbookImgUrl(url);
+                                setQrTouched(true);
                                 toast.success("Set as Scrapbook Photo.");
                               }}
                               className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-[#c99267]/40 text-[9px] text-white cursor-pointer"
@@ -1231,14 +1472,22 @@ export default function AdminInquiriesPage() {
                   isQrPanelOpen ? "rounded-t-[14px]" : "rounded-[14px]"
                 }`}
               >
-                <div className="flex items-center gap-2 text-left">
+                <div className="flex flex-wrap items-center gap-2 text-left">
                   <QrCode className="w-4 h-4 text-[#c99267] flex-shrink-0" />
                   <span className="text-sm font-semibold text-[#f5e3d3]">
                     QR Photobooth Setup
                   </span>
-                  {qrLinkedCode && (
+                  {isCurrentCodeSaved && !hasUnsavedQrChanges ? (
                     <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-mono">
                       Saved: {qrLinkedCode}
+                    </span>
+                  ) : hasUnsavedQrChanges ? (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-[10px] font-medium">
+                      Unsaved changes
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-[10px] font-medium">
+                      Not saved to DB yet
                     </span>
                   )}
                 </div>
@@ -1251,6 +1500,41 @@ export default function AdminInquiriesPage() {
 
               {isQrPanelOpen && (
                 <div className="p-4 pt-2 border-t border-white/10 space-y-4">
+                  {qrLoadError && (
+                    <div className="flex items-start gap-2 rounded-[10px] border border-red-500/40 bg-red-500/10 p-2.5 text-[11px] text-red-200">
+                      <AlertTriangle className="w-4 h-4 text-red-400 flex-shrink-0 mt-0.5" />
+                      <span>
+                        Could not read `photobooth_qr_code`: {qrLoadError}
+                      </span>
+                    </div>
+                  )}
+
+                  {!isCurrentCodeSaved &&
+                    unlinkedCustomerQrCount > 0 &&
+                    qrMode === "create" && (
+                      <div className="flex items-start gap-2 rounded-[10px] border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11px] text-amber-200">
+                        <AlertTriangle className="w-4 h-4 text-amber-300 flex-shrink-0 mt-0.5" />
+                        <span>
+                          This customer already has {unlinkedCustomerQrCount}{" "}
+                          unlinked QR record(s). Switch to{" "}
+                          <strong>Reuse Existing QR</strong> if you meant to
+                          attach one instead of creating a new code.
+                        </span>
+                      </div>
+                    )}
+
+                  {hasBase64ImageInMeta && (
+                    <div className="flex items-start gap-2 rounded-[10px] border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11px] text-amber-200">
+                      <AlertTriangle className="w-4 h-4 text-amber-300 flex-shrink-0 mt-0.5" />
+                      <span>
+                        One or more Cozy Polaroid image fields contain a raw{" "}
+                        <code>data:image/</code> string instead of an HTTPS URL.
+                        Large base64 strings may fail to save or slow down QR
+                        loading.
+                      </span>
+                    </div>
+                  )}
+
                   {/* Create vs Reuse Toggle */}
                   <div className="flex flex-wrap items-center gap-2">
                     <button
@@ -1307,12 +1591,27 @@ export default function AdminInquiriesPage() {
                       <div className="flex items-center gap-2">
                         <input
                           value={qrShareCode}
-                          onChange={(e) =>
-                            setQrShareCode(e.target.value.toUpperCase())
-                          }
+                          onChange={(e) => {
+                            const nextVal = e.target.value
+                              .toUpperCase()
+                              .replace(/\s+/g, "");
+                            setQrShareCode(nextVal);
+                            setQrTouched(true);
+                            if (
+                              qrLinkedCode &&
+                              nextVal !== qrLinkedCode.toUpperCase()
+                            ) {
+                              setQrLinkedCode(null);
+                              setQrSavedSnapshot("");
+                            }
+                          }}
                           readOnly={qrMode === "reuse"}
                           placeholder="FAZZYU-PB-XXXXXX"
-                          className="flex-1 min-w-0 h-[42px] px-3 bg-black/45 border border-white/20 rounded-[10px] text-xs font-mono text-[#f5e3d3] outline-none focus:border-[#c99267]"
+                          className={`flex-1 min-w-0 h-[42px] px-3 bg-black/45 border rounded-[10px] text-xs font-mono text-[#f5e3d3] outline-none ${
+                            qrShareCode && !isCodeFormatValid
+                              ? "border-red-500/70 focus:border-red-400"
+                              : "border-white/20 focus:border-[#c99267]"
+                          }`}
                         />
                         {qrMode === "create" && (
                           <button
@@ -1323,6 +1622,8 @@ export default function AdminInquiriesPage() {
                                 generateUniqueShareCode(qrRecords)
                               );
                               setQrLinkedCode(null);
+                              setQrSavedSnapshot("");
+                              setQrTouched(true);
                             }}
                             className="h-[42px] px-3 rounded-[10px] bg-white/10 hover:bg-white/20 border border-white/15 text-white cursor-pointer"
                           >
@@ -1330,6 +1631,11 @@ export default function AdminInquiriesPage() {
                           </button>
                         )}
                       </div>
+                      {qrShareCode && !isCodeFormatValid && (
+                        <p className="text-[10px] text-red-400 mt-1">
+                          Format must be FAZZYU-PB-XXXX (4–12 letters/numbers).
+                        </p>
+                      )}
                     </div>
 
                     <div>
@@ -1353,7 +1659,10 @@ export default function AdminInquiriesPage() {
                       <input
                         maxLength={80}
                         value={qrTitle}
-                        onChange={(e) => setQrTitle(e.target.value)}
+                        onChange={(e) => {
+                          setQrTitle(e.target.value);
+                          setQrTouched(true);
+                        }}
                         placeholder="e.g. Happy Anniversary!"
                         className="w-full h-[42px] px-3 bg-black/45 border border-white/20 rounded-[10px] text-xs text-white outline-none focus:border-[#c99267]"
                       />
@@ -1364,7 +1673,10 @@ export default function AdminInquiriesPage() {
                       </label>
                       <input
                         value={qrSubtitle}
-                        onChange={(e) => setQrSubtitle(e.target.value)}
+                        onChange={(e) => {
+                          setQrSubtitle(e.target.value);
+                          setQrTouched(true);
+                        }}
                         placeholder="e.g. Made with love by Yuri's Craft"
                         className="w-full h-[42px] px-3 bg-black/45 border border-white/20 rounded-[10px] text-xs text-white outline-none focus:border-[#c99267]"
                       />
@@ -1384,7 +1696,10 @@ export default function AdminInquiriesPage() {
                           const found = PHOTOBOOTH_FILTERS.find(
                             (f) => f.label === label
                           );
-                          if (found) setQrFilterId(found.id);
+                          if (found) {
+                            setQrFilterId(found.id);
+                            setQrTouched(true);
+                          }
                         }}
                       />
                     </div>
@@ -1394,7 +1709,10 @@ export default function AdminInquiriesPage() {
                       </label>
                       <input
                         value={qrLocation}
-                        onChange={(e) => setQrLocation(e.target.value)}
+                        onChange={(e) => {
+                          setQrLocation(e.target.value);
+                          setQrTouched(true);
+                        }}
                         placeholder="Parañaque City"
                         className="w-full h-[42px] px-3 bg-black/45 border border-white/20 rounded-[10px] text-xs text-white outline-none focus:border-[#c99267]"
                       />
@@ -1403,7 +1721,10 @@ export default function AdminInquiriesPage() {
                       <input
                         type="checkbox"
                         checked={qrAutoStickers}
-                        onChange={(e) => setQrAutoStickers(e.target.checked)}
+                        onChange={(e) => {
+                          setQrAutoStickers(e.target.checked);
+                          setQrTouched(true);
+                        }}
                         className="accent-[#c99267]"
                       />
                       Auto-add theme stickers
@@ -1414,45 +1735,53 @@ export default function AdminInquiriesPage() {
                   {isCozySelected && (
                     <div className="space-y-3 pt-2 border-t border-white/10">
                       <p className="text-[11px] font-semibold uppercase tracking-wider text-[#c99267]">
-                        Cozy Polaroid & Envelope Details
+                        Cozy Polaroid &amp; Envelope Details
                       </p>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div className="space-y-1.5">
                           <label className="block text-[11px] text-white/65">
-                            Left Polaroid Image URL & Caption
+                            Left Polaroid Image URL &amp; Caption
                           </label>
                           <input
                             value={qrLeftPolaroidUrl}
-                            onChange={(e) =>
-                              setQrLeftPolaroidUrl(e.target.value)
-                            }
+                            onChange={(e) => {
+                              setQrLeftPolaroidUrl(e.target.value);
+                              setQrTouched(true);
+                            }}
                             placeholder="https://... (or click L above)"
                             className="w-full h-9 px-3 bg-black/45 border border-white/15 rounded-[8px] text-[11px] text-white outline-none focus:border-[#c99267]"
                           />
                           <input
                             maxLength={28}
                             value={qrLeftCaption}
-                            onChange={(e) => setQrLeftCaption(e.target.value)}
+                            onChange={(e) => {
+                              setQrLeftCaption(e.target.value);
+                              setQrTouched(true);
+                            }}
                             placeholder="us forever ♡"
                             className="w-full h-9 px-3 bg-black/45 border border-white/15 rounded-[8px] text-[11px] text-white outline-none focus:border-[#c99267]"
                           />
                         </div>
                         <div className="space-y-1.5">
                           <label className="block text-[11px] text-white/65">
-                            Right Polaroid Image URL & Caption
+                            Right Polaroid Image URL &amp; Caption
                           </label>
                           <input
                             value={qrRightPolaroidUrl}
-                            onChange={(e) =>
-                              setQrRightPolaroidUrl(e.target.value)
-                            }
+                            onChange={(e) => {
+                              setQrRightPolaroidUrl(e.target.value);
+                              setQrTouched(true);
+                            }}
                             placeholder="https://... (or click R above)"
                             className="w-full h-9 px-3 bg-black/45 border border-white/15 rounded-[8px] text-[11px] text-white outline-none focus:border-[#c99267]"
                           />
                           <input
                             maxLength={28}
                             value={qrRightCaption}
-                            onChange={(e) => setQrRightCaption(e.target.value)}
+                            onChange={(e) => {
+                              setQrRightCaption(e.target.value);
+                              setQrTouched(true);
+                            }}
                             placeholder="my favorite day ✿"
                             className="w-full h-9 px-3 bg-black/45 border border-white/15 rounded-[8px] text-[11px] text-white outline-none focus:border-[#c99267]"
                           />
@@ -1462,21 +1791,23 @@ export default function AdminInquiriesPage() {
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div className="space-y-1.5">
                           <label className="block text-[11px] text-white/65">
-                            Scrapbook Card Photo URL & Title
+                            Scrapbook Card Photo URL &amp; Title
                           </label>
                           <input
                             value={qrScrapbookImgUrl}
-                            onChange={(e) =>
-                              setQrScrapbookImgUrl(e.target.value)
-                            }
+                            onChange={(e) => {
+                              setQrScrapbookImgUrl(e.target.value);
+                              setQrTouched(true);
+                            }}
                             placeholder="https://... (or click Card above)"
                             className="w-full h-9 px-3 bg-black/45 border border-white/15 rounded-[8px] text-[11px] text-white outline-none focus:border-[#c99267]"
                           />
                           <input
                             value={qrScrapbookTitle}
-                            onChange={(e) =>
-                              setQrScrapbookTitle(e.target.value)
-                            }
+                            onChange={(e) => {
+                              setQrScrapbookTitle(e.target.value);
+                              setQrTouched(true);
+                            }}
                             placeholder="Our Little Note"
                             className="w-full h-9 px-3 bg-black/45 border border-white/15 rounded-[8px] text-[11px] text-white outline-none focus:border-[#c99267]"
                           />
@@ -1488,9 +1819,10 @@ export default function AdminInquiriesPage() {
                           <textarea
                             rows={3}
                             value={qrScrapbookText}
-                            onChange={(e) =>
-                              setQrScrapbookText(e.target.value)
-                            }
+                            onChange={(e) => {
+                              setQrScrapbookText(e.target.value);
+                              setQrTouched(true);
+                            }}
                             placeholder="Warm message displayed under the scrapbook card photo..."
                             className="w-full p-2.5 bg-black/45 border border-white/15 rounded-[8px] text-[11px] text-white outline-none focus:border-[#c99267] resize-none"
                           />
@@ -1504,7 +1836,10 @@ export default function AdminInquiriesPage() {
                         <textarea
                           rows={3}
                           value={qrEnvelopeLetter}
-                          onChange={(e) => setQrEnvelopeLetter(e.target.value)}
+                          onChange={(e) => {
+                            setQrEnvelopeLetter(e.target.value);
+                            setQrTouched(true);
+                          }}
                           placeholder="Full dedication letter opened when the recipient clicks the envelope..."
                           className="w-full p-2.5 bg-black/45 border border-white/15 rounded-[8px] text-xs text-white outline-none focus:border-[#c99267] resize-y"
                         />
@@ -1514,13 +1849,20 @@ export default function AdminInquiriesPage() {
 
                   {/* Save + Preview + Copy + Download Bar */}
                   <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-4 pt-2 border-t border-white/10">
-                    {qrShareCode.trim() && (
+                    {isCurrentCodeSaved && qrLinkedCode ? (
                       <div className="w-[104px] h-[104px] rounded-[10px] bg-white p-1.5 flex-shrink-0 mx-auto sm:mx-0">
                         <img
-                          src={getQrPngUrl(qrShareCode.trim())}
-                          alt={`QR for ${qrShareCode}`}
+                          src={getQrPngUrl(qrLinkedCode)}
+                          alt={`QR for ${qrLinkedCode}`}
                           className="w-full h-full object-contain"
                         />
+                      </div>
+                    ) : (
+                      <div className="w-[104px] h-[104px] rounded-[10px] border border-dashed border-amber-500/45 bg-black/35 p-2 flex flex-col items-center justify-center text-center gap-1 flex-shrink-0 mx-auto sm:mx-0">
+                        <QrCode className="w-6 h-6 text-amber-300/80" />
+                        <span className="text-[10px] leading-tight text-amber-200/85">
+                          Save to DB to unlock QR
+                        </span>
                       </div>
                     )}
 
@@ -1528,8 +1870,12 @@ export default function AdminInquiriesPage() {
                       <p className="text-[11px] text-white/60 break-all">
                         Direct link:{" "}
                         <span className="font-mono text-white/85">
-                          {qrShareCode.trim()
-                            ? getDirectPhotoboothUrl(qrShareCode.trim())
+                          {isCurrentCodeSaved && qrLinkedCode
+                            ? getDirectPhotoboothUrl(qrLinkedCode)
+                            : normalizedQrShareCode
+                            ? `${getDirectPhotoboothUrl(
+                                normalizedQrShareCode
+                              )} (not active until saved)`
                             : "—"}
                         </span>
                       </p>
@@ -1537,7 +1883,7 @@ export default function AdminInquiriesPage() {
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          disabled={isSavingQr}
+                          disabled={isSavingQr || !isCodeFormatValid}
                           onClick={handleSaveQrCode}
                           className="h-9 px-4 rounded-[10px] bg-[#c99267] hover:bg-[#b57f55] disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
                         >
@@ -1546,16 +1892,20 @@ export default function AdminInquiriesPage() {
                           ) : (
                             <CheckCircle2 className="w-3.5 h-3.5" />
                           )}
-                          {qrLinkedCode ? "Update QR in DB" : "Save QR to DB"}
+                          {isCurrentCodeSaved
+                            ? hasUnsavedQrChanges
+                              ? "Save Changes to DB"
+                              : "Update QR in DB"
+                            : "Save QR to DB"}
                         </button>
 
                         <button
                           type="button"
-                          disabled={!qrShareCode.trim()}
+                          disabled={!isCurrentCodeSaved || !qrLinkedCode}
                           onClick={() =>
-                            handleCopy(qrShareCode.trim().toUpperCase(), "code")
+                            qrLinkedCode && handleCopy(qrLinkedCode, "code")
                           }
-                          className="h-9 px-3 rounded-[10px] bg-white/10 hover:bg-white/20 disabled:opacity-40 text-xs text-white flex items-center gap-1.5 cursor-pointer"
+                          className="h-9 px-3 rounded-[10px] bg-white/10 hover:bg-white/20 disabled:opacity-40 disabled:cursor-not-allowed text-xs text-white flex items-center gap-1.5 cursor-pointer"
                         >
                           {copiedKey === "code" ? (
                             <Check className="w-3.5 h-3.5 text-emerald-400" />
@@ -1567,14 +1917,15 @@ export default function AdminInquiriesPage() {
 
                         <button
                           type="button"
-                          disabled={!qrShareCode.trim()}
+                          disabled={!isCurrentCodeSaved || !qrLinkedCode}
                           onClick={() =>
+                            qrLinkedCode &&
                             handleCopy(
-                              getDirectPhotoboothUrl(qrShareCode.trim()),
+                              getDirectPhotoboothUrl(qrLinkedCode),
                               "link"
                             )
                           }
-                          className="h-9 px-3 rounded-[10px] bg-white/10 hover:bg-white/20 disabled:opacity-40 text-xs text-white flex items-center gap-1.5 cursor-pointer"
+                          className="h-9 px-3 rounded-[10px] bg-white/10 hover:bg-white/20 disabled:opacity-40 disabled:cursor-not-allowed text-xs text-white flex items-center gap-1.5 cursor-pointer"
                         >
                           {copiedKey === "link" ? (
                             <Check className="w-3.5 h-3.5 text-emerald-400" />
@@ -1586,9 +1937,9 @@ export default function AdminInquiriesPage() {
 
                         <button
                           type="button"
-                          disabled={!qrShareCode.trim()}
+                          disabled={!isCurrentCodeSaved || !qrLinkedCode}
                           onClick={handleDownloadQrPng}
-                          className="h-9 px-3 rounded-[10px] bg-white/10 hover:bg-white/20 disabled:opacity-40 text-xs text-white flex items-center gap-1.5 cursor-pointer"
+                          className="h-9 px-3 rounded-[10px] bg-white/10 hover:bg-white/20 disabled:opacity-40 disabled:cursor-not-allowed text-xs text-white flex items-center gap-1.5 cursor-pointer"
                         >
                           <Download className="w-3.5 h-3.5" />
                           Download QR

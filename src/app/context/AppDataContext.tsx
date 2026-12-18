@@ -250,22 +250,41 @@ const CHAT_SESSION_KEY_PREFIX = "fazzyu_chat_session_id_";
 
 const AppDataContext = createContext<AppDataContextValue | null>(null);
 
+function isShortPhotoboothCode(raw: string): boolean {
+  return /^FAZZYU-PB-[A-Z0-9]{4,12}$/i.test(raw.trim());
+}
+
 function normalizePhotoboothShareCode(raw: string): string {
   const trimmed = raw.trim();
-  if (/^FAZZYU-PB-[A-Z0-9]{4,12}$/i.test(trimmed)) {
+  if (isShortPhotoboothCode(trimmed)) {
     return trimmed.toUpperCase();
   }
   return trimmed;
 }
 
+function formatSupabaseError(err: any): string {
+  if (!err) return "Unknown Supabase error";
+  const parts = [
+    err.code ? `[${err.code}]` : "",
+    err.message || "Request failed",
+    err.details ? `(${err.details})` : "",
+    err.hint ? `Hint: ${err.hint}` : "",
+  ].filter(Boolean);
+  return parts.join(" ");
+}
+
 function mapPhotoboothQrRow(row: any): PhotoboothQrRecord {
   return {
     qrCodeId: Number(row.qr_code_id),
-    shareCode: row.share_code,
-    presetId: row.preset_id,
+    shareCode: String(row.share_code || "").trim(),
+    presetId: String(row.preset_id || "").trim(),
     bannerTitle: row.banner_title || "",
     bannerSubtitle: row.banner_subtitle || undefined,
-    autoStickers: Boolean(row.auto_stickers),
+    autoStickers:
+      typeof row.auto_stickers === "boolean"
+        ? row.auto_stickers
+        : String(row.auto_stickers ?? "true").toLowerCase() !== "false" &&
+          row.auto_stickers !== 0,
     customerId: row.customer_id ?? null,
     orderId: row.order_id ?? null,
     scanCount: Number(row.scan_count ?? 0),
@@ -1811,24 +1830,124 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
   }
 
   // --- PHOTOBOOTH QR & SESSION TRACKING ---
-  async function savePhotoboothQrCode(params: PhotoboothQrRecord) {
-    const { error } = await supabase.from("photobooth_qr_code").upsert(
-      {
-        share_code: normalizePhotoboothShareCode(params.shareCode),
-        preset_id: params.presetId,
-        banner_title: params.bannerTitle.slice(0, 80),
-        banner_subtitle: params.bannerSubtitle?.trim()
-          ? params.bannerSubtitle
-          : null,
-        auto_stickers: params.autoStickers,
-        customer_id: params.customerId ?? null,
-        order_id: params.orderId ?? null,
-      },
-      { onConflict: "share_code" }
-    );
-    if (error) {
-      console.error("Failed to save Photobooth QR code:", error);
-      throw error;
+  async function findPhotoboothRowId(normalizedCode: string): Promise<number | null> {
+    const { data: exactRows, error: exactErr } = await supabase
+      .from("photobooth_qr_code")
+      .select("qr_code_id")
+      .eq("share_code", normalizedCode)
+      .order("qr_code_id", { ascending: false })
+      .limit(1);
+
+    if (exactErr) {
+      console.warn(
+        "Photobooth existing-row lookup failed:",
+        formatSupabaseError(exactErr)
+      );
+      return null;
+    }
+
+    if (exactRows && exactRows.length > 0) {
+      return Number(exactRows[0].qr_code_id);
+    }
+
+    if (isShortPhotoboothCode(normalizedCode)) {
+      const { data: ciRows, error: ciErr } = await supabase
+        .from("photobooth_qr_code")
+        .select("qr_code_id")
+        .ilike("share_code", normalizedCode)
+        .order("qr_code_id", { ascending: false })
+        .limit(1);
+
+      if (!ciErr && ciRows && ciRows.length > 0) {
+        return Number(ciRows[0].qr_code_id);
+      }
+    }
+
+    return null;
+  }
+
+  async function savePhotoboothQrCode(params: PhotoboothQrRecord): Promise<void> {
+    const normalizedCode = normalizePhotoboothShareCode(params.shareCode || "");
+    if (!normalizedCode) {
+      throw new Error("Share code is required to save a Photobooth QR code.");
+    }
+
+    const cleanCustomerId =
+      params.customerId !== null &&
+      params.customerId !== undefined &&
+      Number.isFinite(Number(params.customerId)) &&
+      Number(params.customerId) > 0
+        ? Number(params.customerId)
+        : null;
+
+    const cleanOrderId = params.orderId?.trim() ? params.orderId.trim() : null;
+
+    const rowPayload = {
+      share_code: normalizedCode,
+      preset_id: (params.presetId || "fazzyu-signature").trim(),
+      banner_title: (params.bannerTitle || "Happy Special Day!").trim().slice(0, 80),
+      banner_subtitle: params.bannerSubtitle?.trim()
+        ? params.bannerSubtitle
+        : null,
+      auto_stickers: Boolean(params.autoStickers),
+      customer_id: cleanCustomerId,
+      order_id: cleanOrderId,
+    };
+
+    // Avoid .upsert(..., { onConflict: "share_code" }) so tables without a UNIQUE
+    // constraint on share_code (or INSERT-only RLS policies) don't fail with 42P10/42501.
+    const existingId = await findPhotoboothRowId(normalizedCode);
+
+    if (existingId !== null) {
+      const { error: updateErr } = await supabase
+        .from("photobooth_qr_code")
+        .update(rowPayload)
+        .eq("qr_code_id", existingId)
+        .select("qr_code_id")
+        .single();
+
+      if (updateErr) {
+        const msg = `Failed to update Photobooth QR code "${normalizedCode}": ${formatSupabaseError(
+          updateErr
+        )}`;
+        console.error(msg);
+        throw new Error(msg);
+      }
+      return;
+    }
+
+    const { error: insertErr } = await supabase
+      .from("photobooth_qr_code")
+      .insert(rowPayload)
+      .select("qr_code_id")
+      .single();
+
+    if (insertErr) {
+      // Handle race condition if another save inserted the same unique share_code first
+      if (insertErr.code === "23505") {
+        const { error: retryUpdateErr } = await supabase
+          .from("photobooth_qr_code")
+          .update(rowPayload)
+          .eq("share_code", normalizedCode)
+          .select("qr_code_id")
+          .single();
+
+        if (!retryUpdateErr) return;
+
+        const retryMsg = `Failed to update duplicate Photobooth QR code "${normalizedCode}": ${formatSupabaseError(
+          retryUpdateErr
+        )}`;
+        console.error(retryMsg);
+        throw new Error(retryMsg);
+      }
+
+      const msg = `Failed to save Photobooth QR code "${normalizedCode}": ${formatSupabaseError(
+        insertErr
+      )}`;
+      console.error(msg, {
+        bannerSubtitleLength: rowPayload.banner_subtitle?.length ?? 0,
+      });
+      throw new Error(msg);
     }
   }
 
@@ -1838,19 +1957,50 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     const normalized = normalizePhotoboothShareCode(shareCode);
     if (!normalized) return null;
 
-    const { data, error } = await supabase
-      .from("photobooth_qr_code")
-      .select(
-        "qr_code_id, share_code, preset_id, banner_title, banner_subtitle, auto_stickers, customer_id, order_id, scan_count"
-      )
-      .eq("share_code", normalized)
-      .maybeSingle();
+    const selectCols =
+      "qr_code_id, share_code, preset_id, banner_title, banner_subtitle, auto_stickers, customer_id, order_id, scan_count";
 
-    if (error) {
-      console.error("Failed to fetch Photobooth QR code:", error);
-      throw error;
+    const { data: exactRows, error: exactErr } = await supabase
+      .from("photobooth_qr_code")
+      .select(selectCols)
+      .eq("share_code", normalized)
+      .order("qr_code_id", { ascending: false })
+      .limit(1);
+
+    if (exactErr) {
+      console.error(
+        "Failed to fetch Photobooth QR code:",
+        formatSupabaseError(exactErr)
+      );
+      throw exactErr;
     }
-    return data ? mapPhotoboothQrRow(data) : null;
+
+    if (exactRows && exactRows.length > 0) {
+      return mapPhotoboothQrRow(exactRows[0]);
+    }
+
+    if (isShortPhotoboothCode(normalized)) {
+      const { data: ciRows, error: ciErr } = await supabase
+        .from("photobooth_qr_code")
+        .select(selectCols)
+        .ilike("share_code", normalized)
+        .order("qr_code_id", { ascending: false })
+        .limit(1);
+
+      if (ciErr) {
+        console.error(
+          "Failed to fetch Photobooth QR code (case-insensitive):",
+          formatSupabaseError(ciErr)
+        );
+        throw ciErr;
+      }
+
+      if (ciRows && ciRows.length > 0) {
+        return mapPhotoboothQrRow(ciRows[0]);
+      }
+    }
+
+    return null;
   }
 
   async function getPhotoboothQrCodes(): Promise<PhotoboothQrRecord[]> {
@@ -1862,7 +2012,10 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       .order("qr_code_id", { ascending: false });
 
     if (error) {
-      console.error("Failed to list Photobooth QR codes:", error);
+      console.error(
+        "Failed to list Photobooth QR codes:",
+        formatSupabaseError(error)
+      );
       throw error;
     }
     return (data || []).map(mapPhotoboothQrRow);
@@ -1871,27 +2024,58 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
   async function logPhotoboothActivity(shareCode?: string) {
     let qrCodeId: number | null = null;
 
-    if (shareCode) {
-      const normalized = normalizePhotoboothShareCode(shareCode);
-      const { data: qrRow } = await supabase
-        .from("photobooth_qr_code")
-        .select("qr_code_id, scan_count")
-        .eq("share_code", normalized)
-        .maybeSingle();
-
-      if (qrRow) {
-        qrCodeId = qrRow.qr_code_id;
-        await supabase
+    try {
+      if (shareCode) {
+        const normalized = normalizePhotoboothShareCode(shareCode);
+        const { data: qrRows } = await supabase
           .from("photobooth_qr_code")
-          .update({ scan_count: (qrRow.scan_count || 0) + 1 })
-          .eq("qr_code_id", qrCodeId);
-      }
-    }
+          .select("qr_code_id, scan_count")
+          .eq("share_code", normalized)
+          .order("qr_code_id", { ascending: false })
+          .limit(1);
 
-    await supabase.from("photobooth_session").insert({
-      customer_id: null,
-      qr_code_id: qrCodeId,
-    });
+        let qrRow = qrRows && qrRows.length > 0 ? qrRows[0] : null;
+
+        if (!qrRow && isShortPhotoboothCode(normalized)) {
+          const { data: ciRows } = await supabase
+            .from("photobooth_qr_code")
+            .select("qr_code_id, scan_count")
+            .ilike("share_code", normalized)
+            .order("qr_code_id", { ascending: false })
+            .limit(1);
+          qrRow = ciRows && ciRows.length > 0 ? ciRows[0] : null;
+        }
+
+        if (qrRow) {
+          qrCodeId = Number(qrRow.qr_code_id);
+          const { error: scanErr } = await supabase
+            .from("photobooth_qr_code")
+            .update({ scan_count: Number(qrRow.scan_count || 0) + 1 })
+            .eq("qr_code_id", qrCodeId);
+          if (scanErr) {
+            console.warn(
+              "Photobooth scan_count update skipped:",
+              formatSupabaseError(scanErr)
+            );
+          }
+        }
+      }
+
+      const { error: sessionErr } = await supabase
+        .from("photobooth_session")
+        .insert({
+          customer_id: null,
+          qr_code_id: qrCodeId,
+        });
+      if (sessionErr) {
+        console.warn(
+          "Photobooth session log skipped:",
+          formatSupabaseError(sessionErr)
+        );
+      }
+    } catch (err) {
+      console.warn("Photobooth activity log skipped:", err);
+    }
   }
 
   // --- SHARED AI CHAT SESSION & CONVERSATION HISTORY (SCOPED PER USER) ---
