@@ -1,24 +1,24 @@
 import { useState, useRef, useEffect, useCallback } from "react";
-import { useNavigate, useSearchParams } from "react-router";
+import { useNavigate } from "react-router";
 import { motion, AnimatePresence } from "motion/react";
 import {
   ArrowLeft, Upload, X, Sparkles, Send, AlertCircle,
   Plus, Minus, Loader2, Bot, User, ImageIcon, RefreshCw, Check,
-  Camera, QrCode, Download, Copy, RotateCcw
+  Camera, QrCode, RotateCcw, Mail
 } from "lucide-react";
-import QRCode from "qrcode";
 import { toast } from "sonner";
 import { useAppData, supabase } from "@/app/context/AppDataContext";
 import {
   PHOTOBOOTH_PRESETS,
   getPresetById,
-  encodePhotoboothQR,
-  encodePhotoboothCode,
 } from "@/app/utils/photoboothThemes";
 
 const CATEGORIES = ["Bouquets", "Themed", "Dolls", "Crafts"];
 const SIZE_OPTIONS = ["Mini", "Small", "Medium", "Large", "Extra Large / Custom"];
 const DAILY_IMAGE_GENERATION_LIMIT = 10;
+
+// Change this value to your final QR Gift Photobooth add-on price (in PHP)
+const PHOTOBOOTH_ADDON_PRICE = 50;
 
 const STUDIO_WELCOME_TEXT =
   "Hi there! I'm your AI Co-Designer. Describe your dream fuzzy wire bouquet, custom fuzzy wire doll, or themed gift, and I'll generate a concept image for you! (Up to 10 concept generations per day per account.)";
@@ -63,6 +63,18 @@ type AiConceptModalState = {
   prompt: string;
   isAdded: boolean;
 };
+
+type PhotoboothSlotKey = "leftPolaroid" | "rightPolaroid" | "scrapbookCard";
+
+const PHOTOBOOTH_SLOT_META: {
+  key: PhotoboothSlotKey;
+  label: string;
+  hint: string;
+}[] = [
+  { key: "leftPolaroid", label: "Left Polaroid", hint: "Hanging photo #1" },
+  { key: "rightPolaroid", label: "Right Polaroid", hint: "Hanging photo #2" },
+  { key: "scrapbookCard", label: "Scrapbook Card", hint: "Side widget photo" },
+];
 
 function getTodayDateKey(): string {
   const now = new Date();
@@ -122,16 +134,13 @@ export default function CustomOrderPage() {
     customizedMaterials,
     deliveryZones,
     submitNormalizedCustomOrder,
-    savePhotoboothQrCode,
     activeChatSessionId,
     ensureChatSession,
     logChatMessage,
   } = useAppData();
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
   const fileRef = useRef<HTMLInputElement>(null);
   const chatContainerRef = useRef<HTMLDivElement>(null);
-  const photoboothSectionRef = useRef<HTMLDivElement>(null);
 
   // Per-account daily AI image generation quota state (10/day/account)
   const [accountId, setAccountId] = useState<string>("guest");
@@ -236,19 +245,33 @@ export default function CustomOrderPage() {
     isAdded: false,
   });
 
-  // Standalone Customized Photobooth State
-  const [pbPresetId, setPbPresetId] = useState<string>(PHOTOBOOTH_PRESETS[0].id);
+  // Paid Add-On Inquiry State: Personalized QR Gift Photobooth
+  const [includePhotoboothAddon, setIncludePhotoboothAddon] = useState(false);
+  const [pbPresetId, setPbPresetId] = useState<string>(
+    PHOTOBOOTH_PRESETS[0]?.id ?? "custom"
+  );
   const [pbBannerTitle, setPbBannerTitle] = useState("Happy Special Day! 🌸");
-  const [pbBannerSubtitle, setPbBannerSubtitle] = useState("Handcrafted with love by Yuri's Craft");
+  const [pbBannerSubtitle, setPbBannerSubtitle] = useState(
+    "Handcrafted with love by Yuri's Craft"
+  );
+  const [pbEnvelopeLetter, setPbEnvelopeLetter] = useState("");
   const [pbAutoStickers, setPbAutoStickers] = useState(true);
-  const [generatedQrDataUrl, setGeneratedQrDataUrl] = useState<string | null>(null);
-  const [generatedShareCode, setGeneratedShareCode] = useState<string | null>(null);
-  const [isCodeCopied, setIsCodeCopied] = useState(false);
-  const [isGeneratingQr, setIsGeneratingQr] = useState(false);
+  const [pbSlotPhotos, setPbSlotPhotos] = useState<Record<PhotoboothSlotKey, string>>({
+    leftPolaroid: "",
+    rightPolaroid: "",
+    scrapbookCard: "",
+  });
+  const [uploadingSlot, setUploadingSlot] = useState<PhotoboothSlotKey | null>(null);
+  const pbSlotInputRefs = useRef<Record<PhotoboothSlotKey, HTMLInputElement | null>>({
+    leftPolaroid: null,
+    rightPolaroid: null,
+    scrapbookCard: null,
+  });
 
   const flowers = customizedMaterials.filter((m) => m.category === "flower");
   const wrappers = customizedMaterials.filter((m) => m.category === "wrapper");
-  const selectedPbPreset = getPresetById(pbPresetId);
+  const isCustomPbTheme = pbPresetId === "custom";
+  const selectedPbPreset = isCustomPbTheme ? null : getPresetById(pbPresetId);
 
   function appendStudioMessage(msg: StudioMessage) {
     setStudioMessages((prev) => [...prev, msg]);
@@ -269,18 +292,6 @@ export default function CustomOrderPage() {
     }
   }, [studioMessages.length, isAiThinking, isImageGenerating]);
 
-  useEffect(() => {
-    if (searchParams.get("section") === "photobooth") {
-      setTimeout(() => {
-        photoboothSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-      }, 150);
-    }
-  }, [searchParams]);
-
-  function scrollToCustomizedPhotobooth() {
-    photoboothSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }
-
   function handleQuantityChange(id: string, delta: number) {
     setQuantities((prev) => {
       const current = prev[id] || 0;
@@ -292,71 +303,8 @@ export default function CustomOrderPage() {
     (sum, mat) => sum + mat.price * (quantities[mat.id] || 0),
     0
   );
-  const totalPrice = materialsPrice;
-
-  function resetGeneratedOutputs() {
-    setGeneratedQrDataUrl(null);
-    setGeneratedShareCode(null);
-    setIsCodeCopied(false);
-  }
-
-  // --- CUSTOMIZED PHOTOBOOTH QR & ALTERNATIVE CODE GENERATOR --- //
-  async function handleGeneratePhotoboothQR() {
-    setIsGeneratingQr(true);
-    try {
-      const payloadObj = {
-        v: 1 as const,
-        app: "fazzyu-pb" as const,
-        presetId: pbPresetId,
-        title: pbBannerTitle.trim() || selectedPbPreset.name,
-        subtitle: pbBannerSubtitle.trim(),
-        autoStickers: pbAutoStickers,
-      };
-
-      const qrPayload = encodePhotoboothQR(payloadObj);
-      const shareCode = encodePhotoboothCode(payloadObj);
-
-      const qrDataUrl = await QRCode.toDataURL(qrPayload, {
-        width: 512,
-        margin: 4,
-        errorCorrectionLevel: "M",
-        color: {
-          dark: "#140e11",
-          light: "#ffffff",
-        },
-      });
-
-      await savePhotoboothQrCode({
-        shareCode,
-        presetId: pbPresetId,
-        bannerTitle: payloadObj.title,
-        bannerSubtitle: payloadObj.subtitle,
-        autoStickers: pbAutoStickers,
-      });
-
-      setGeneratedQrDataUrl(qrDataUrl);
-      setGeneratedShareCode(shareCode);
-      setIsCodeCopied(false);
-      toast.success("Photobooth QR & pasteable code saved and ready!");
-    } catch (err) {
-      console.error("QR generation failed:", err);
-      toast.error("Could not generate QR/code. Try shortening your banner text.");
-    } finally {
-      setIsGeneratingQr(false);
-    }
-  }
-
-  async function handleCopyShareCode() {
-    if (!generatedShareCode) return;
-    try {
-      await navigator.clipboard.writeText(generatedShareCode);
-      setIsCodeCopied(true);
-      toast.success("Photobooth code copied to clipboard!");
-      setTimeout(() => setIsCodeCopied(false), 2500);
-    } catch {
-      toast.error("Could not copy automatically. Please select and copy the code manually.");
-    }
-  }
+  const photoboothAddonPrice = includePhotoboothAddon ? PHOTOBOOTH_ADDON_PRICE : 0;
+  const totalPrice = materialsPrice + photoboothAddonPrice;
 
   function blobToBase64(blob: Blob): Promise<string> {
     return new Promise((resolve, reject) => {
@@ -374,7 +322,6 @@ export default function CustomOrderPage() {
   ) {
     if (!userPrompt.trim() || isAiThinking || isImageGenerating) return;
 
-    // If explicitly triggering image generation (Form-to-AI or Regenerate), check daily quota upfront
     if (options?.forceGenerate) {
       const latestCount = readDailyUsageCount(accountId);
       setDailyGenerationsUsed(latestCount);
@@ -461,8 +408,6 @@ export default function CustomOrderPage() {
       };
 
       if (!geminiRes.ok) {
-        // If Gemini is temporarily overloaded (503/429) during a forced image generation (Form/Regenerate),
-        // fall back directly to a structured fuzzy-wire prompt so image generation still succeeds.
         if (
           (geminiRes.status === 503 || geminiRes.status === 429) &&
           options?.forceGenerate
@@ -523,7 +468,6 @@ export default function CustomOrderPage() {
         hasValidPrompt;
 
       if (shouldGenerateImage) {
-        // Enforce 10 image generations per day per account
         const latestCount = readDailyUsageCount(accountId);
         if (latestCount >= DAILY_IMAGE_GENERATION_LIMIT) {
           setDailyGenerationsUsed(latestCount);
@@ -538,7 +482,6 @@ export default function CustomOrderPage() {
           return;
         }
 
-        // Reserve 1 generation slot for today
         const nextUsageCount = latestCount + 1;
         updateDailyUsage(nextUsageCount);
         reservedQuotaSlot = true;
@@ -597,7 +540,6 @@ export default function CustomOrderPage() {
         );
       }
     } catch (error) {
-      // Roll back the reserved generation slot if generation failed before returning an image
       if (reservedQuotaSlot) {
         updateDailyUsage(readDailyUsageCount(accountId) - 1);
       }
@@ -665,7 +607,21 @@ export default function CustomOrderPage() {
     }
   }
 
-  // --- UPLOADER HELPERS --- //
+  // --- UPLOADER HELPERS (REUSES EXISTING "images" BUCKET & "inspo/" PREFIX) --- //
+  async function uploadFileToSupabase(file: File, prefix = "inspo"): Promise<string> {
+    const fileExt = file.name.split(".").pop() || "jpg";
+    const fileName = `${prefix}-${Date.now()}-${Math.random().toString(36).substring(2)}.${fileExt}`;
+    const filePath = `inspo/${fileName}`;
+
+    const { error: uploadError } = await supabase.storage
+      .from("images")
+      .upload(filePath, file);
+    if (uploadError) throw uploadError;
+
+    const { data } = supabase.storage.from("images").getPublicUrl(filePath);
+    return data.publicUrl;
+  }
+
   async function uploadLocalImageToSupabase(url: string): Promise<string> {
     if (url.startsWith("http://") || url.startsWith("https://")) {
       return url;
@@ -677,9 +633,11 @@ export default function CustomOrderPage() {
       const fileName = `inspo-ai-${Date.now()}-${Math.random().toString(36).substring(2)}.${fileExt}`;
       const filePath = `inspo/${fileName}`;
 
-      const { error: uploadError } = await supabase.storage.from("images").upload(filePath, blob, {
-        contentType: blob.type || "image/jpeg",
-      });
+      const { error: uploadError } = await supabase.storage
+        .from("images")
+        .upload(filePath, blob, {
+          contentType: blob.type || "image/jpeg",
+        });
 
       if (uploadError) throw uploadError;
 
@@ -697,15 +655,8 @@ export default function CustomOrderPage() {
     try {
       const newUrls: string[] = [];
       for (const file of Array.from(files)) {
-        const fileExt = file.name.split('.').pop();
-        const fileName = `inspo-${Date.now()}-${Math.random().toString(36).substring(2)}.${fileExt}`;
-        const filePath = `inspo/${fileName}`;
-
-        const { error: uploadError } = await supabase.storage.from('images').upload(filePath, file);
-        if (uploadError) throw uploadError;
-
-        const { data } = supabase.storage.from('images').getPublicUrl(filePath);
-        newUrls.push(data.publicUrl);
+        const publicUrl = await uploadFileToSupabase(file, "inspo");
+        newUrls.push(publicUrl);
       }
       setImages((prev) => [...prev, ...newUrls]);
     } catch (error) {
@@ -714,6 +665,26 @@ export default function CustomOrderPage() {
     } finally {
       setIsUploading(false);
       if (fileRef.current) fileRef.current.value = "";
+    }
+  }
+
+  async function handleSlotPhotoUpload(
+    slotKey: PhotoboothSlotKey,
+    files: FileList | null
+  ) {
+    if (!files || files.length === 0) return;
+    setUploadingSlot(slotKey);
+    try {
+      const publicUrl = await uploadFileToSupabase(files[0], `pb-${slotKey}`);
+      setPbSlotPhotos((prev) => ({ ...prev, [slotKey]: publicUrl }));
+      toast.success("Photobooth photo uploaded!");
+    } catch (error) {
+      console.error("Photobooth slot upload error:", error);
+      toast.error("Failed to upload photobooth photo.");
+    } finally {
+      setUploadingSlot(null);
+      const inputEl = pbSlotInputRefs.current[slotKey];
+      if (inputEl) inputEl.value = "";
     }
   }
 
@@ -741,7 +712,13 @@ export default function CustomOrderPage() {
       return;
     }
 
-    // 2. Validate customer contact & delivery fields
+    // 2. Validate QR Photobooth add-on fields if selected
+    if (includePhotoboothAddon && !pbBannerTitle.trim()) {
+      toast.error("Please enter a banner headline for your QR Gift Photobooth add-on.");
+      return;
+    }
+
+    // 3. Validate customer contact & delivery fields
     if (!customerName.trim()) {
       toast.error("Please enter your full name.");
       return;
@@ -761,11 +738,19 @@ export default function CustomOrderPage() {
     }
 
     setIsUploading(true);
-    const toastId = toast.loading("Uploading inspiration pictures & preparing order...");
+    const toastId = toast.loading("Uploading pictures & preparing your order inquiry...");
 
     try {
       const publicImageUrls = await Promise.all(
         images.map((img) => uploadLocalImageToSupabase(img))
+      );
+
+      const pbSlotUrls = includePhotoboothAddon
+        ? Object.values(pbSlotPhotos).filter(Boolean)
+        : [];
+
+      const allOrderImages = Array.from(
+        new Set([...publicImageUrls, ...pbSlotUrls])
       );
 
       const uploadedAiConcepts = await Promise.all(
@@ -788,7 +773,7 @@ export default function CustomOrderPage() {
         .map((m) => `${m.quantity}x ${m.name}`)
         .join(", ");
 
-      let compiledTitle = `Custom ${category}`;
+      const compiledTitle = `Custom ${category}`;
       let compiledDefinition = `Size: ${size}`;
       if (colorPalette.trim()) {
         compiledDefinition += ` | Color: ${colorPalette.trim()}`;
@@ -799,16 +784,58 @@ export default function CustomOrderPage() {
         compiledDefinition += ` | Theme: ${themeInput.trim()}`;
       }
 
+      const pbThemeLabel = isCustomPbTheme
+        ? "Custom / New Design (Admin to create)"
+        : `${selectedPbPreset?.name ?? pbPresetId} (${pbPresetId})`;
+
+      const photoboothDetailsBlock = includePhotoboothAddon
+        ? [
+            `--- QR PHOTOBOOTH ADD-ON (+₱${PHOTOBOOTH_ADDON_PRICE}) ---`,
+            `Theme: ${pbThemeLabel}`,
+            `Banner Title: ${pbBannerTitle.trim()}`,
+            pbBannerSubtitle.trim()
+              ? `Subtitle / Note: ${pbBannerSubtitle.trim()}`
+              : "",
+            pbEnvelopeLetter.trim()
+              ? `Envelope Letter: ${pbEnvelopeLetter.trim()}`
+              : "",
+            `Auto-Stickers: ${pbAutoStickers ? "Yes" : "No"}`,
+            pbSlotPhotos.leftPolaroid
+              ? `Left Polaroid URL: ${pbSlotPhotos.leftPolaroid}`
+              : "",
+            pbSlotPhotos.rightPolaroid
+              ? `Right Polaroid URL: ${pbSlotPhotos.rightPolaroid}`
+              : "",
+            pbSlotPhotos.scrapbookCard
+              ? `Scrapbook Card URL: ${pbSlotPhotos.scrapbookCard}`
+              : "",
+          ]
+            .filter(Boolean)
+            .join("\n")
+        : "";
+
+      if (includePhotoboothAddon) {
+        compiledDefinition += ` | Add-On: QR Gift Photobooth (+₱${PHOTOBOOTH_ADDON_PRICE})`;
+      }
+
       const fullAddress = selectedZoneName
         ? `${customerAddress.trim()} (${selectedZoneName})`
         : customerAddress.trim();
 
+      const baseDescription =
+        description.trim() ||
+        `Custom ${category} request (${compiledDefinition})`;
+      const compiledDescription = photoboothDetailsBlock
+        ? `${baseDescription}\n\n${photoboothDetailsBlock}`
+        : baseDescription;
+
       const compiledNotes = [
         customerFbLink.trim() ? `FB / Messenger: ${customerFbLink.trim()}` : "",
         notes.trim(),
+        photoboothDetailsBlock,
       ]
         .filter(Boolean)
-        .join("\n");
+        .join("\n\n");
 
       await submitNormalizedCustomOrder({
         orderId,
@@ -818,7 +845,7 @@ export default function CustomOrderPage() {
         size,
         color: colorPalette.trim(),
         themeInput: themeInput.trim(),
-        description: description.trim() || `Custom ${category} request (${compiledDefinition})`,
+        description: compiledDescription,
         definition: compiledDefinition,
         customerName: customerName.trim(),
         customerContact: trimmedContact,
@@ -828,18 +855,28 @@ export default function CustomOrderPage() {
           materialId: m.materialId,
           quantity: m.quantity,
         })),
-        images: publicImageUrls,
+        images: allOrderImages,
         aiConcepts: uploadedAiConcepts,
         submissionMethod: usedAiChat ? "AI Chat" : "Form",
       });
 
       let inspoText = "";
-      if (publicImageUrls.length > 0) {
-        inspoText = `\n\nInspiration / Concept Images:\n` + publicImageUrls.map((url, i) => `${i + 1}. ${url}`).join("\n");
+      if (allOrderImages.length > 0) {
+        inspoText =
+          `\n\nInspiration / Photobooth Images:\n` +
+          allOrderImages.map((url, i) => `${i + 1}. ${url}`).join("\n");
       }
 
+      const pbMessengerText = includePhotoboothAddon
+        ? `\n\n${photoboothDetailsBlock}`
+        : "";
+
+      const priceBreakdownText = includePhotoboothAddon
+        ? `₱${totalPrice} (Item: ₱${materialsPrice} + QR Photobooth Add-On: ₱${PHOTOBOOTH_ADDON_PRICE})`
+        : `₱${totalPrice}`;
+
       const summaryText = encodeURIComponent(
-        `Hello! I just submitted a Custom Order on your website!\n\nOrder ID: ${orderId}\nCategory: ${category}\nDetails: ${compiledDefinition}\nDelivery: ${fullAddress}\nEstimated Price: ₱${totalPrice}\nName: ${customerName.trim()}\nContact: ${trimmedContact}${inspoText}`
+        `Hello! I just submitted a Custom Order on your website!\n\nOrder ID: ${orderId}\nCategory: ${category}\nDetails: ${compiledDefinition}\nDelivery: ${fullAddress}\nEstimated Price: ${priceBreakdownText}\nName: ${customerName.trim()}\nContact: ${trimmedContact}${pbMessengerText}${inspoText}`
       );
 
       toast.dismiss(toastId);
@@ -859,16 +896,11 @@ export default function CustomOrderPage() {
     <div className="bg-[#1E1518] min-h-screen text-white font-sans selection:bg-[#ca498c] selection:text-white pb-20">
       <div className="max-w-4xl mx-auto px-4 py-8 sm:py-10 lg:py-14">
         <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
-          <button onClick={() => navigate(-1)} className="flex items-center gap-2 text-white/60 hover:text-white transition-colors cursor-pointer text-sm">
-            <ArrowLeft className="w-4 h-4" /> Back to Shop
-          </button>
-
           <button
-            type="button"
-            onClick={scrollToCustomizedPhotobooth}
-            className="px-4 py-2 rounded-full bg-[#ca498c]/20 hover:bg-[#ca498c] border border-[#ca498c] text-white text-xs sm:text-sm font-semibold flex items-center gap-2 shadow-[0_4px_20px_rgba(202,73,140,0.3)] transition-all cursor-pointer"
+            onClick={() => navigate(-1)}
+            className="flex items-center gap-2 text-white/60 hover:text-white transition-colors cursor-pointer text-sm"
           >
-            <Camera className="w-4 h-4" /> Customized Photobooth
+            <ArrowLeft className="w-4 h-4" /> Back to Shop
           </button>
         </div>
 
@@ -998,6 +1030,7 @@ export default function CustomOrderPage() {
 
         {/* ── CUSTOMIZED ORDER FORM ── */}
         <form onSubmit={handleSubmitOrder} className="space-y-6 sm:space-y-8">
+          {/* STEP 1 */}
           <div className="bg-[#140e11] border border-white/20 rounded-[20px] p-4 sm:p-6 space-y-4 shadow-xl">
             <h2 className="font-serif text-lg sm:text-xl text-white/90">1. Choose Creation Type *</h2>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
@@ -1014,6 +1047,7 @@ export default function CustomOrderPage() {
             </div>
           </div>
 
+          {/* STEP 2 */}
           {category === "Bouquets" && (
             <div className="bg-[#140e11] border border-white/20 rounded-[20px] p-4 sm:p-6 space-y-5 sm:space-y-6 shadow-xl">
               <div className="flex items-center justify-between">
@@ -1067,6 +1101,7 @@ export default function CustomOrderPage() {
             </div>
           )}
 
+          {/* STEP 3 */}
           <div className="bg-[#140e11] border border-white/20 rounded-[20px] p-4 sm:p-6 space-y-5 sm:space-y-6 shadow-xl">
             <h2 className="font-serif text-lg sm:text-xl text-white/90">3. Select Wrapping Style, Color & Size</h2>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6 mb-4">
@@ -1146,8 +1181,313 @@ export default function CustomOrderPage() {
             </div>
           </div>
 
+          {/* ── STEP 4: OPTIONAL PAID ADD-ON INQUIRY (QR GIFT PHOTOBOOTH) ── */}
+          <div
+            className={`rounded-[20px] p-4 sm:p-6 border shadow-xl transition-all ${
+              includePhotoboothAddon
+                ? "bg-[#140e11] border-[#ca498c]/70 shadow-[0_10px_35px_rgba(202,73,140,0.2)]"
+                : "bg-[#140e11] border-white/20"
+            }`}
+          >
+            <label className="flex items-start justify-between gap-3 cursor-pointer select-none">
+              <div className="flex items-start gap-3">
+                <input
+                  type="checkbox"
+                  checked={includePhotoboothAddon}
+                  onChange={(e) => setIncludePhotoboothAddon(e.target.checked)}
+                  className="accent-[#ca498c] w-5 h-5 mt-0.5 rounded cursor-pointer flex-shrink-0"
+                />
+                <div>
+                  <h2 className="font-serif text-lg sm:text-xl text-white/95 flex items-center gap-2">
+                    <QrCode className="w-5 h-5 text-[#ca498c] flex-shrink-0" />
+                    4. Optional Add-On: Personalized QR Gift Photobooth
+                  </h2>
+                  <p className="text-xs text-white/65 mt-1 leading-relaxed">
+                    Request a private QR-unlocked photobooth surprise (with custom theme, banner, optional secret envelope letter, and hanging polaroid photos). Our admin prepares the design and sends your QR code & unlock code once confirmed.
+                  </p>
+                </div>
+              </div>
+              <span className="px-3 py-1 rounded-full bg-[#ca498c]/20 border border-[#ca498c]/50 text-[#E8A0BE] text-xs font-semibold whitespace-nowrap flex-shrink-0">
+                +₱{PHOTOBOOTH_ADDON_PRICE}
+              </span>
+            </label>
+
+            <AnimatePresence initial={false}>
+              {includePhotoboothAddon && (
+                <motion.div
+                  initial={{ opacity: 0, height: 0 }}
+                  animate={{ opacity: 1, height: "auto" }}
+                  exit={{ opacity: 0, height: 0 }}
+                  transition={{ duration: 0.25 }}
+                  className="overflow-hidden"
+                >
+                  <div className="pt-5 mt-5 border-t border-white/10 space-y-5">
+                    {/* Theme Preset Picker */}
+                    <div>
+                      <label className="block text-xs sm:text-sm font-medium text-white/85 mb-2.5">
+                        Preferred Photobooth Design *
+                      </label>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                        {PHOTOBOOTH_PRESETS.map((preset) => {
+                          const active = pbPresetId === preset.id;
+                          return (
+                            <button
+                              type="button"
+                              key={preset.id}
+                              onClick={() => setPbPresetId(preset.id)}
+                              className={`p-3 rounded-[14px] border text-left transition-all cursor-pointer flex flex-col gap-2 ${
+                                active
+                                  ? "bg-[#ca498c]/15 border-[#ca498c] shadow-[0_0_16px_rgba(202,73,140,0.25)]"
+                                  : "bg-black/35 border-white/10 hover:border-white/30"
+                              }`}
+                            >
+                              <div
+                                className="h-12 w-full rounded-[9px] border border-white/15 flex items-center justify-between px-3"
+                                style={{ background: preset.previewGradient }}
+                              >
+                                <span className="text-sm tracking-widest">
+                                  {preset.stickers.slice(0, 4).join(" ")}
+                                </span>
+                                {active && (
+                                  <span className="w-5 h-5 rounded-full bg-white text-[#140e11] flex items-center justify-center flex-shrink-0">
+                                    <Check className="w-3 h-3 stroke-[3]" />
+                                  </span>
+                                )}
+                              </div>
+                              <div>
+                                <p className="text-xs font-semibold text-white">{preset.name}</p>
+                                <p className="text-[10px] text-white/60 leading-snug mt-0.5 line-clamp-2">
+                                  {preset.description}
+                                </p>
+                              </div>
+                            </button>
+                          );
+                        })}
+
+                        {/* Custom / New Design Option */}
+                        <button
+                          type="button"
+                          onClick={() => setPbPresetId("custom")}
+                          className={`p-3 rounded-[14px] border text-left transition-all cursor-pointer flex flex-col gap-2 ${
+                            isCustomPbTheme
+                              ? "bg-[#ca498c]/15 border-[#ca498c] shadow-[0_0_16px_rgba(202,73,140,0.25)]"
+                              : "bg-black/35 border-dashed border-white/25 hover:border-white/45"
+                          }`}
+                        >
+                          <div className="h-12 w-full rounded-[9px] border border-white/15 bg-gradient-to-br from-[#3b2620] via-[#261815] to-[#140e11] flex items-center justify-between px-3">
+                            <span className="flex items-center gap-1.5 text-xs text-[#E8A0BE] font-medium">
+                              <Camera className="w-3.5 h-3.5" /> Custom Request
+                            </span>
+                            {isCustomPbTheme && (
+                              <span className="w-5 h-5 rounded-full bg-white text-[#140e11] flex items-center justify-center flex-shrink-0">
+                                <Check className="w-3 h-3 stroke-[3]" />
+                              </span>
+                            )}
+                          </div>
+                          <div>
+                            <p className="text-xs font-semibold text-white">
+                              Custom / Admin to Design
+                            </p>
+                            <p className="text-[10px] text-white/60 leading-snug mt-0.5">
+                              Request a brand-new layout, palette, or theme tailored for your gift.
+                            </p>
+                          </div>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Text Fields & Live Mini Preview */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div className="space-y-3">
+                        <div>
+                          <label className="block text-xs font-medium text-white/80 mb-1.5">
+                            Banner Headline / Screen Title *
+                          </label>
+                          <input
+                            type="text"
+                            maxLength={48}
+                            required={includePhotoboothAddon}
+                            value={pbBannerTitle}
+                            onChange={(e) => setPbBannerTitle(e.target.value)}
+                            placeholder="e.g. Happy Birthday, Mae! 🎂"
+                            className="w-full h-11 bg-black/40 border border-white/20 rounded-[10px] px-3.5 text-sm text-white outline-none focus:border-[#ca498c]"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-white/80 mb-1.5">
+                            Subtitle / Dedication Line
+                          </label>
+                          <input
+                            type="text"
+                            maxLength={60}
+                            value={pbBannerSubtitle}
+                            onChange={(e) => setPbBannerSubtitle(e.target.value)}
+                            placeholder="e.g. From Andrie • Yuri's Craft"
+                            className="w-full h-11 bg-black/40 border border-white/20 rounded-[10px] px-3.5 text-sm text-white outline-none focus:border-[#ca498c]"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="flex items-center gap-1.5 text-xs font-medium text-white/80 mb-1.5">
+                            <Mail className="w-3.5 h-3.5 text-[#ca498c]" />
+                            Envelope / Scrapbook Letter Message (Optional)
+                          </label>
+                          <textarea
+                            rows={2}
+                            maxLength={300}
+                            value={pbEnvelopeLetter}
+                            onChange={(e) => setPbEnvelopeLetter(e.target.value)}
+                            placeholder="Short message shown inside the clickable letter envelope or scrapbook card..."
+                            className="w-full bg-black/40 border border-white/20 rounded-[10px] p-3 text-xs sm:text-sm text-white outline-none focus:border-[#ca498c] resize-none"
+                          />
+                        </div>
+
+                        <label className="flex items-center gap-2.5 text-xs text-white/80 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={pbAutoStickers}
+                            onChange={(e) => setPbAutoStickers(e.target.checked)}
+                            className="accent-[#ca498c] w-4 h-4 rounded cursor-pointer flex-shrink-0"
+                          />
+                          <span>Include matching auto-stickers on screen</span>
+                        </label>
+                      </div>
+
+                      <div
+                        className="rounded-[16px] p-4 border flex flex-col justify-between min-h-[190px]"
+                        style={{
+                          background:
+                            selectedPbPreset?.previewGradient ??
+                            "linear-gradient(135deg, #3c261f 0%, #241612 60%, #140e11 100%)",
+                          borderColor: selectedPbPreset?.accentHex ?? "#ca498c",
+                        }}
+                      >
+                        <div className="flex items-center justify-between text-[11px] text-white/80">
+                          <span className="px-2.5 py-0.5 rounded-full bg-black/45 backdrop-blur-sm border border-white/15">
+                            {isCustomPbTheme ? "Custom Request Preview" : "Theme Request Preview"}
+                          </span>
+                          <span>
+                            {selectedPbPreset
+                              ? selectedPbPreset.stickers.slice(0, 3).join(" ")
+                              : "💌 ✨ 📸"}
+                          </span>
+                        </div>
+
+                        <div
+                          className="my-2 rounded-[12px] p-3 border text-center shadow-lg"
+                          style={{
+                            backgroundColor:
+                              selectedPbPreset?.windowBgHex ?? "rgba(28, 19, 17, 0.92)",
+                            borderColor: selectedPbPreset?.accentHex ?? "#ca498c",
+                          }}
+                        >
+                          <p
+                            className="font-serif text-sm sm:text-base font-bold break-words"
+                            style={{
+                              color: selectedPbPreset?.accentLightHex ?? "#f6d5c5",
+                            }}
+                          >
+                            {pbBannerTitle || selectedPbPreset?.name || "Custom Gift Photobooth"}
+                          </p>
+                          {pbBannerSubtitle && (
+                            <p className="text-[11px] text-white/75 mt-0.5 break-words">
+                              {pbBannerSubtitle}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="text-[10px] text-white/75 text-center leading-snug">
+                          QR & unlock code are issued by the admin after reviewing your inquiry
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Optional Slot Photos for Polaroids / Scrapbook Card */}
+                    <div>
+                      <label className="block text-xs font-medium text-white/85 mb-1">
+                        Optional Starter Photos (for Hanging Polaroid / Scrapbook Themes)
+                      </label>
+                      <p className="text-[11px] text-white/55 mb-2.5">
+                        Upload up to 3 photos you want pre-loaded onto the photobooth screen. Recipients can still swap hanging photos anytime!
+                      </p>
+                      <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
+                        {PHOTOBOOTH_SLOT_META.map((slot) => {
+                          const slotUrl = pbSlotPhotos[slot.key];
+                          const isBusy = uploadingSlot === slot.key;
+                          return (
+                            <div
+                              key={slot.key}
+                              className="bg-black/35 border border-white/15 rounded-[12px] p-2 flex flex-col items-center text-center gap-1.5"
+                            >
+                              <input
+                                ref={(el) => {
+                                  pbSlotInputRefs.current[slot.key] = el;
+                                }}
+                                type="file"
+                                accept="image/*"
+                                className="hidden"
+                                onChange={(e) =>
+                                  handleSlotPhotoUpload(slot.key, e.target.files)
+                                }
+                              />
+                              {slotUrl ? (
+                                <div className="relative w-full aspect-square rounded-[8px] overflow-hidden border border-white/20 bg-black/50">
+                                  <img
+                                    src={slotUrl}
+                                    alt={slot.label}
+                                    className="w-full h-full object-cover"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setPbSlotPhotos((prev) => ({
+                                        ...prev,
+                                        [slot.key]: "",
+                                      }))
+                                    }
+                                    className="absolute top-1 right-1 w-5 h-5 bg-black/75 rounded-full flex items-center justify-center text-white hover:bg-red-600 cursor-pointer"
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => pbSlotInputRefs.current[slot.key]?.click()}
+                                  className="w-full aspect-square rounded-[8px] border border-dashed border-white/25 hover:border-[#ca498c] bg-black/25 flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                                >
+                                  {isBusy ? (
+                                    <Loader2 className="w-4 h-4 text-[#ca498c] animate-spin" />
+                                  ) : (
+                                    <Upload className="w-4 h-4 text-white/60" />
+                                  )}
+                                  <span className="text-[10px] text-white/60 px-1">
+                                    {isBusy ? "Uploading..." : "Upload"}
+                                  </span>
+                                </button>
+                              )}
+                              <div className="leading-tight">
+                                <p className="text-[11px] font-medium text-white/90">
+                                  {slot.label}
+                                </p>
+                                <p className="text-[9px] text-white/50">{slot.hint}</p>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
+
+          {/* ── STEP 5: CUSTOMER INFORMATION ── */}
           <div className="bg-[#140e11] border border-white/20 rounded-[20px] p-4 sm:p-6 space-y-4 shadow-xl">
-            <h2 className="font-serif text-lg sm:text-xl text-white/90">4. Your Information & Delivery Card *</h2>
+            <h2 className="font-serif text-lg sm:text-xl text-white/90">5. Your Information & Delivery Card *</h2>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs sm:text-sm font-medium text-white/80 mb-1">Full Name *</label>
@@ -1225,10 +1565,25 @@ export default function CustomOrderPage() {
             </div>
           </div>
 
+          {/* ── TOTAL PRICE & SUBMIT ── */}
           <div className="bg-[#140e11] border border-white/20 rounded-[20px] p-4 sm:p-6 space-y-4 shadow-xl">
-            <div className="flex items-center justify-between pb-4 border-b border-white/10">
-              <span className="text-white/80 font-medium text-sm sm:text-base">Estimated Total Price:</span>
-              <span className="font-serif text-2xl sm:text-3xl text-[#ca498c]">₱{totalPrice}</span>
+            <div className="space-y-2 pb-4 border-b border-white/10">
+              {includePhotoboothAddon && (
+                <div className="space-y-1 text-xs text-white/70 pb-1">
+                  <div className="flex items-center justify-between">
+                    <span>Selected Materials Subtotal:</span>
+                    <span>₱{materialsPrice}</span>
+                  </div>
+                  <div className="flex items-center justify-between text-[#E8A0BE]">
+                    <span>QR Gift Photobooth Add-On:</span>
+                    <span>+₱{PHOTOBOOTH_ADDON_PRICE}</span>
+                  </div>
+                </div>
+              )}
+              <div className="flex items-center justify-between">
+                <span className="text-white/80 font-medium text-sm sm:text-base">Estimated Total Price:</span>
+                <span className="font-serif text-2xl sm:text-3xl text-[#ca498c]">₱{totalPrice}</span>
+              </div>
             </div>
 
             <div className="flex flex-col sm:flex-row gap-3">
@@ -1246,276 +1601,20 @@ export default function CustomOrderPage() {
 
               <button
                 type="submit"
-                disabled={isUploading}
+                disabled={isUploading || uploadingSlot !== null}
                 className="flex-1 h-12 sm:h-14 bg-[#ca498c] hover:bg-[#b83d7a] text-white font-semibold rounded-full shadow-[0_4px_25px_rgba(209,126,165,0.5)] transition-all flex items-center justify-center gap-2 cursor-pointer text-xs sm:text-sm px-4 disabled:opacity-50"
               >
-                {isUploading ? <Loader2 className="w-5 h-5 animate-spin" /> : <Send className="w-5 h-5" />}
+                {isUploading || uploadingSlot !== null ? <Loader2 className="w-5 h-5 animate-spin" /> : <Send className="w-5 h-5" />}
                 Submit & Send to Messenger
               </button>
             </div>
 
             <div className="bg-black/30 border border-white/10 rounded-[14px] p-3.5 sm:p-4 flex items-start gap-3 text-xs text-white/70">
               <AlertCircle className="w-4 h-4 text-[#ca498c] flex-shrink-0 mt-0.5" />
-              <p className="leading-relaxed"><strong className="text-white">Important Note:</strong> We require at least a <strong className="text-white">30% downpayment</strong> to process your custom bouquet. Please allow <strong className="text-white">2 to 5 days</strong> for crafting and completion.</p>
+              <p className="leading-relaxed"><strong className="text-white">Important Note:</strong> We require at least a <strong className="text-white">30% downpayment</strong> to process your custom order. Please allow <strong className="text-white">2 to 5 days</strong> for crafting and completion.</p>
             </div>
           </div>
         </form>
-
-        {/* ── STANDALONE CUSTOMIZED PHOTOBOOTH SECTION ── */}
-        <div
-          ref={photoboothSectionRef}
-          id="customized-photobooth"
-          className="mt-12 sm:mt-14 pt-8 sm:pt-10 border-t border-white/15 scroll-mt-8"
-        >
-          <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="font-serif text-2xl sm:text-3xl text-white flex items-center gap-2.5 sm:gap-3">
-                <Camera className="w-6 h-6 sm:w-7 sm:h-7 text-[#ca498c] flex-shrink-0" /> Customized Photobooth
-              </h2>
-              <p className="text-white/70 text-xs sm:text-sm mt-1">
-                Pick a premade theme, customize your banner message, and generate a QR code or pasteable code to unlock it in the Magic Photobooth!
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => navigate("/photobooth")}
-              className="px-4 py-2 rounded-full bg-white/10 hover:bg-white/20 border border-white/20 text-white text-xs font-medium flex items-center gap-2 cursor-pointer transition-colors"
-            >
-              <Camera className="w-3.5 h-3.5 text-[#ca498c]" /> Go to Photobooth
-            </button>
-          </div>
-
-          <div className="bg-[#140e11] border border-[#ca498c]/45 rounded-[20px] p-4 sm:p-6 space-y-6 shadow-[0_10px_40px_rgba(202,73,140,0.18)]">
-            <div>
-              <label className="block text-xs sm:text-sm font-medium text-white/85 mb-3">
-                1. Choose a Premade Photobooth Design
-              </label>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                {PHOTOBOOTH_PRESETS.map((preset) => {
-                  const active = pbPresetId === preset.id;
-                  return (
-                    <button
-                      type="button"
-                      key={preset.id}
-                      onClick={() => {
-                        setPbPresetId(preset.id);
-                        resetGeneratedOutputs();
-                      }}
-                      className={`p-3.5 rounded-[14px] border text-left transition-all cursor-pointer flex flex-col gap-2 ${
-                        active
-                          ? "bg-[#ca498c]/15 border-[#ca498c] shadow-[0_0_20px_rgba(202,73,140,0.28)]"
-                          : "bg-black/35 border-white/10 hover:border-white/30"
-                      }`}
-                    >
-                      <div
-                        className="h-14 w-full rounded-[10px] border border-white/15 flex items-center justify-between px-3"
-                        style={{ background: preset.previewGradient }}
-                      >
-                        <span className="text-base tracking-widest">
-                          {preset.stickers.join(" ")}
-                        </span>
-                        {active && (
-                          <span className="w-5 h-5 rounded-full bg-white text-[#140e11] flex items-center justify-center flex-shrink-0">
-                            <Check className="w-3 h-3 stroke-[3]" />
-                          </span>
-                        )}
-                      </div>
-                      <div>
-                        <p className="text-sm font-semibold text-white">{preset.name}</p>
-                        <p className="text-[11px] text-white/60 leading-snug mt-0.5">
-                          {preset.description}
-                        </p>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-5 pt-2">
-              <div className="space-y-3">
-                <div>
-                  <label className="block text-xs font-medium text-white/80 mb-1.5">
-                    2. Custom Screen Banner Headline
-                  </label>
-                  <input
-                    type="text"
-                    maxLength={48}
-                    value={pbBannerTitle}
-                    onChange={(e) => {
-                      setPbBannerTitle(e.target.value);
-                      resetGeneratedOutputs();
-                    }}
-                    placeholder="e.g. Happy Birthday, Mae! 🎂"
-                    className="w-full h-11 bg-black/40 border border-white/20 rounded-[10px] px-3.5 text-sm text-white outline-none focus:border-[#ca498c]"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-white/80 mb-1.5">
-                    Subtitle / Dedication Note
-                  </label>
-                  <input
-                    type="text"
-                    maxLength={60}
-                    value={pbBannerSubtitle}
-                    onChange={(e) => {
-                      setPbBannerSubtitle(e.target.value);
-                      resetGeneratedOutputs();
-                    }}
-                    placeholder="e.g. From Andrie • Yuri's Craft"
-                    className="w-full h-11 bg-black/40 border border-white/20 rounded-[10px] px-3.5 text-sm text-white outline-none focus:border-[#ca498c]"
-                  />
-                </div>
-
-                <label className="flex items-center gap-2.5 text-xs text-white/80 cursor-pointer pt-1">
-                  <input
-                    type="checkbox"
-                    checked={pbAutoStickers}
-                    onChange={(e) => {
-                      setPbAutoStickers(e.target.checked);
-                      resetGeneratedOutputs();
-                    }}
-                    className="accent-[#ca498c] w-4 h-4 rounded cursor-pointer flex-shrink-0"
-                  />
-                  <span>Auto-decorate screen with matching theme stickers</span>
-                </label>
-              </div>
-
-              <div
-                className="rounded-[16px] p-4 border flex flex-col justify-between min-h-[175px]"
-                style={{
-                  background: selectedPbPreset.previewGradient,
-                  borderColor: selectedPbPreset.accentHex,
-                }}
-              >
-                <div className="flex items-center justify-between text-[11px] text-white/80">
-                  <span className="px-2.5 py-0.5 rounded-full bg-black/45 backdrop-blur-sm border border-white/15">
-                    Live Theme Preview
-                  </span>
-                  <span>{selectedPbPreset.stickers.slice(0, 3).join(" ")}</span>
-                </div>
-
-                <div
-                  className="my-2 rounded-[12px] p-3 border text-center shadow-lg"
-                  style={{
-                    backgroundColor: selectedPbPreset.windowBgHex,
-                    borderColor: selectedPbPreset.accentHex,
-                  }}
-                >
-                  <p
-                    className="font-serif text-sm sm:text-base font-bold break-words"
-                    style={{ color: selectedPbPreset.accentLightHex }}
-                  >
-                    {pbBannerTitle || selectedPbPreset.name}
-                  </p>
-                  {pbBannerSubtitle && (
-                    <p className="text-[11px] text-white/75 mt-0.5 break-words">{pbBannerSubtitle}</p>
-                  )}
-                </div>
-
-                <div className="text-[10px] text-white/70 text-center">
-                  Works via QR scan or by pasting the generated code
-                </div>
-              </div>
-            </div>
-
-            <div className="pt-3 space-y-4 border-t border-white/10">
-              <button
-                type="button"
-                onClick={handleGeneratePhotoboothQR}
-                disabled={isGeneratingQr}
-                className="w-full sm:w-auto px-6 py-3.5 rounded-full bg-[#ca498c] hover:bg-[#b83d7a] text-white font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-[0_4px_20px_rgba(202,73,140,0.45)] transition-all cursor-pointer"
-              >
-                {isGeneratingQr ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <QrCode className="w-4 h-4" />
-                )}
-                <span>
-                  {generatedQrDataUrl
-                    ? "Regenerate Photobooth QR & Code"
-                    : "Generate Photobooth QR & Code"}
-                </span>
-              </button>
-
-              {generatedQrDataUrl && generatedShareCode && (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-black/40 border border-white/15 rounded-[16px] p-3.5 sm:p-4">
-                  <div className="flex flex-wrap sm:flex-nowrap items-center gap-3.5 sm:gap-4">
-                    <img
-                      src={generatedQrDataUrl}
-                      alt="Customized Photobooth QR Code"
-                      className="w-24 h-24 rounded-[10px] bg-white p-1 border border-white/20 flex-shrink-0"
-                    />
-                    <div className="space-y-1.5 min-w-0 flex-1">
-                      <p className="text-xs font-semibold text-white">
-                        Option 1: Scan or Upload QR
-                      </p>
-                      <p className="text-[11px] text-white/65 leading-snug">
-                        Scan with a camera or upload this QR image in the Photobooth.
-                      </p>
-                      <a
-                        href={generatedQrDataUrl}
-                        download={`fazzyu-photobooth-${pbPresetId}.png`}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white text-[#140e11] hover:bg-white/90 text-xs font-semibold cursor-pointer mt-1"
-                      >
-                        <Download className="w-3.5 h-3.5" /> Download QR
-                      </a>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-col justify-between bg-[#140e11] border border-[#ca498c]/35 rounded-[12px] p-3.5 space-y-2.5 min-w-0">
-                    <div>
-                      <p className="text-xs font-semibold text-[#E8A0BE]">
-                        Option 2: Copy & Paste Code (No 2nd Device Needed)
-                      </p>
-                      <p className="text-[11px] text-white/60 leading-snug mt-0.5">
-                        Copy this code and paste it inside the Photobooth to load your theme immediately:
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-2 min-w-0">
-                      <input
-                        type="text"
-                        readOnly
-                        value={generatedShareCode}
-                        onClick={(e) => (e.target as HTMLInputElement).select()}
-                        className="flex-1 min-w-0 h-9 bg-black/60 border border-white/20 rounded-[8px] px-2.5 text-xs font-mono text-white/90 outline-none select-all"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleCopyShareCode}
-                        className={`px-3.5 h-9 rounded-[8px] text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer flex-shrink-0 ${
-                          isCodeCopied
-                            ? "bg-green-600 text-white"
-                            : "bg-[#ca498c] hover:bg-[#b83d7a] text-white"
-                        }`}
-                      >
-                        {isCodeCopied ? (
-                          <>
-                            <Check className="w-3.5 h-3.5" /> Copied
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5" /> Copy
-                          </>
-                        )}
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => navigate("/photobooth")}
-                      className="w-full py-2 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-white text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-                    >
-                      <Camera className="w-3.5 h-3.5 text-[#ca498c]" /> Open Photobooth Now
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
 
         {/* ── Pop-Up Modal for Generated AI Concept ── */}
         <AnimatePresence>

@@ -132,6 +132,7 @@ export type CustomOrderSubmission = {
 };
 
 export type PhotoboothQrRecord = {
+  qrCodeId?: number;
   shareCode: string;
   presetId: string;
   bannerTitle: string;
@@ -139,6 +140,7 @@ export type PhotoboothQrRecord = {
   autoStickers: boolean;
   customerId?: number | null;
   orderId?: string | null;
+  scanCount?: number;
 };
 
 export type SharedChatMessage = {
@@ -181,6 +183,8 @@ interface AppDataContextValue {
   deleteCustomizedMaterial: (id: string) => Promise<void>;
 
   savePhotoboothQrCode: (params: PhotoboothQrRecord) => Promise<void>;
+  getPhotoboothQrCodeByShareCode: (shareCode: string) => Promise<PhotoboothQrRecord | null>;
+  getPhotoboothQrCodes: () => Promise<PhotoboothQrRecord[]>;
   logPhotoboothActivity: (shareCode?: string) => Promise<void>;
 
   activeChatSessionId: number | null;
@@ -245,6 +249,28 @@ const LEGACY_CHAT_SESSION_KEY = "fazzyu_chat_session_id";
 const CHAT_SESSION_KEY_PREFIX = "fazzyu_chat_session_id_";
 
 const AppDataContext = createContext<AppDataContextValue | null>(null);
+
+function normalizePhotoboothShareCode(raw: string): string {
+  const trimmed = raw.trim();
+  if (/^FAZZYU-PB-[A-Z0-9]{4,12}$/i.test(trimmed)) {
+    return trimmed.toUpperCase();
+  }
+  return trimmed;
+}
+
+function mapPhotoboothQrRow(row: any): PhotoboothQrRecord {
+  return {
+    qrCodeId: Number(row.qr_code_id),
+    shareCode: row.share_code,
+    presetId: row.preset_id,
+    bannerTitle: row.banner_title || "",
+    bannerSubtitle: row.banner_subtitle || undefined,
+    autoStickers: Boolean(row.auto_stickers),
+    customerId: row.customer_id ?? null,
+    orderId: row.order_id ?? null,
+    scanCount: Number(row.scan_count ?? 0),
+  };
+}
 
 function getChatSessionStorageKey(userId: string | null): string {
   return `${CHAT_SESSION_KEY_PREFIX}${userId || "guest"}`;
@@ -1788,11 +1814,11 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
   async function savePhotoboothQrCode(params: PhotoboothQrRecord) {
     const { error } = await supabase.from("photobooth_qr_code").upsert(
       {
-        share_code: params.shareCode,
+        share_code: normalizePhotoboothShareCode(params.shareCode),
         preset_id: params.presetId,
         banner_title: params.bannerTitle.slice(0, 80),
-        banner_subtitle: params.bannerSubtitle
-          ? params.bannerSubtitle.slice(0, 100)
+        banner_subtitle: params.bannerSubtitle?.trim()
+          ? params.bannerSubtitle
           : null,
         auto_stickers: params.autoStickers,
         customer_id: params.customerId ?? null,
@@ -1800,17 +1826,57 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       },
       { onConflict: "share_code" }
     );
-    if (error) console.error("Failed to save Photobooth QR code:", error);
+    if (error) {
+      console.error("Failed to save Photobooth QR code:", error);
+      throw error;
+    }
+  }
+
+  async function getPhotoboothQrCodeByShareCode(
+    shareCode: string
+  ): Promise<PhotoboothQrRecord | null> {
+    const normalized = normalizePhotoboothShareCode(shareCode);
+    if (!normalized) return null;
+
+    const { data, error } = await supabase
+      .from("photobooth_qr_code")
+      .select(
+        "qr_code_id, share_code, preset_id, banner_title, banner_subtitle, auto_stickers, customer_id, order_id, scan_count"
+      )
+      .eq("share_code", normalized)
+      .maybeSingle();
+
+    if (error) {
+      console.error("Failed to fetch Photobooth QR code:", error);
+      throw error;
+    }
+    return data ? mapPhotoboothQrRow(data) : null;
+  }
+
+  async function getPhotoboothQrCodes(): Promise<PhotoboothQrRecord[]> {
+    const { data, error } = await supabase
+      .from("photobooth_qr_code")
+      .select(
+        "qr_code_id, share_code, preset_id, banner_title, banner_subtitle, auto_stickers, customer_id, order_id, scan_count"
+      )
+      .order("qr_code_id", { ascending: false });
+
+    if (error) {
+      console.error("Failed to list Photobooth QR codes:", error);
+      throw error;
+    }
+    return (data || []).map(mapPhotoboothQrRow);
   }
 
   async function logPhotoboothActivity(shareCode?: string) {
     let qrCodeId: number | null = null;
 
     if (shareCode) {
+      const normalized = normalizePhotoboothShareCode(shareCode);
       const { data: qrRow } = await supabase
         .from("photobooth_qr_code")
         .select("qr_code_id, scan_count")
-        .eq("share_code", shareCode)
+        .eq("share_code", normalized)
         .maybeSingle();
 
       if (qrRow) {
@@ -1933,6 +1999,8 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         updateCustomizedMaterial,
         deleteCustomizedMaterial,
         savePhotoboothQrCode,
+        getPhotoboothQrCodeByShareCode,
+        getPhotoboothQrCodes,
         logPhotoboothActivity,
         activeChatSessionId,
         sharedChatHistory,
